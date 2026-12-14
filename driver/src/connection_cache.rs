@@ -3,7 +3,8 @@ use alloc::string::{String, ToString};
 use core::time::Duration;
 
 use crate::connection::{
-    Connection, ConnectionV4, ConnectionV6, Key, RedirectInfo, Verdict, PM_DNS_PORT, PM_SPN_PORT,
+    Connection, ConnectionV4, ConnectionV6, Direction, Key, RedirectInfo, Verdict, PM_DNS_PORT,
+    PM_SPN_PORT,
 };
 use crate::port_connections::{Entry, PortConnections};
 use smoltcp::wire::IpProtocol;
@@ -20,17 +21,19 @@ const MAX_STALE_EVICTIONS: usize = 100;
 const ENDED_RETENTION_MS: u64 = Duration::from_secs(60).as_millis() as u64;
 
 /// How long a TCP connection may see no traffic before it is evicted as stale. A TCP connection
-/// has a reliable end (the endpoint closure and resource release callouts), so this only catches
-/// one whose close was missed. It is longer than Windows' default TCP keepalive time (2 hours): an
-/// idle connection is still open, and evicting one costs its owner a new decision by user space on
-/// its next packet (see the packet layer).
-const TCP_STALE_MS: u64 = Duration::from_secs(3 * 60 * 60).as_millis() as u64;
+/// ends with its socket (the endpoint closure and resource release callouts), so this is only a
+/// fallback for a close that was missed. It is the minimum RFC 5382 (REQ-5) sets for an
+/// established connection: Windows' default TCP keepalive time (2 hours) plus 4 minutes. An idle
+/// connection is still open, and evicting one costs its owner a new decision by user space on its
+/// next packet (see the packet layer).
+const TCP_STALE_MS: u64 = Duration::from_secs((2 * 60 + 4) * 60).as_millis() as u64;
 
-/// How long a UDP flow may see no traffic before it is evicted as stale. UDP has no per-flow end:
-/// one unconnected socket serves any number of remotes, and its closure only arrives when the
-/// socket closes, often with its process. A quiet UDP flow is therefore taken as ended. If it
-/// sends again, the packet layer has user space decide it anew.
-const UDP_STALE_MS: u64 = Duration::from_secs(120).as_millis() as u64;
+/// How long a UDP flow may see no traffic before it is evicted as stale. A UDP flow ends with its
+/// socket (the resource release callout ends every flow on the socket's port), so this is a
+/// fallback for a close that was missed, and the only end of a flow an unconnected socket that
+/// serves many remotes stops using while it stays open. It is the default RFC 4787 (REQ-5c)
+/// recommends. If an evicted flow sends again, the packet layer has user space decide it anew.
+const UDP_STALE_MS: u64 = Duration::from_secs(5 * 60).as_millis() as u64;
 
 // Selects the correct per-port slot from the tcp/udp arrays.
 fn get_port<'a, T: Connection>(
@@ -329,11 +332,14 @@ impl ConnectionCache {
         ports_clean_ended(&self.tcp_v6, &self.udp_v6, on_stale_v6);
     }
 
-    /// Fails the connection matching `key` if it is still undecided, so a verdict that arrived in
-    /// the meantime is kept.
-    pub fn fail_if_undecided(&self, key: &Key) {
+    /// Fails the connection matching `key` if it is inbound and still undecided, so a verdict that
+    /// arrived in the meantime is kept. An outbound connection is left undecided: see
+    /// `Device::resolve_unanswered`.
+    pub fn fail_if_undecided_inbound(&self, key: &Key) {
         fn fail<T: Connection>(conn: &T) {
-            conn.replace_verdict(Verdict::Undecided, Verdict::Failed);
+            if matches!(conn.get_direction(), Direction::Inbound) {
+                conn.replace_verdict(Verdict::Undecided, Verdict::Failed);
+            }
         }
         if key.is_ipv6() {
             with_exact(&self.tcp_v6, &self.udp_v6, key, fail);

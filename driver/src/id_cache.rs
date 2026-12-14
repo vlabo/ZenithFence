@@ -34,7 +34,7 @@ pub struct IdCache {
     // shared global), so the cache must be safe under `&self`. The id is handed
     // out with `fetch_add` *while holding the values lock* (see `push`).
     next_id: AtomicU64,
-    /// Packets taken out by `pop_expired`.
+    /// ALE-layer packets taken out by `pop_expired`.
     expired: AtomicUsize,
 }
 
@@ -122,26 +122,39 @@ impl IdCache {
         return values.iter().map(|entry| entry.id).collect();
     }
 
-    /// Takes out every packet pushed before `cutoff_ms` (`get_monotonic_ms`). A cutoff of 0, which
-    /// a caller's saturating subtraction gives while the clock is younger than its window, takes
-    /// out nothing: no timestamp is below it, so a packet pushed at clock 0 is not old enough.
+    /// Takes out every ALE-layer packet pushed before `cutoff_ms` (`get_monotonic_ms`). A cutoff of
+    /// 0, which a caller's saturating subtraction gives while the clock is younger than its window,
+    /// takes out nothing: no timestamp is below it, so a packet pushed at clock 0 is not old enough.
+    ///
+    /// Only ALE-layer packets expire. Each one is a pended or deferred classify that holds the
+    /// connecting thread, or the connection, until it is completed, so it must be released even
+    /// when user space never answers. A packet-layer packet is a copy whose original was already
+    /// absorbed: nothing waits on it, so it stays until its verdict arrives or the cache is drained
+    /// (`pop_all`), however long user space is suspended. `MAX_PENDING_PACKETS` bounds how many can
+    /// pile up.
     pub fn pop_expired(&self, cutoff_ms: u64) -> Vec<(Key, Packet)> {
         let mut expired = Vec::new();
         let mut values = self.values.write_lock();
-        // The oldest entries are at the front.
-        while values
-            .front()
-            .is_some_and(|entry| entry.queued_at_ms < cutoff_ms)
-        {
-            if let Some(entry) = values.pop_front() {
+        // The deque is in time order, so the entries old enough form a prefix of it. The
+        // packet-layer entries in that prefix stay in place, which keeps the deque in id order for
+        // `pop_id`; they are walked over again on every pass, at most `MAX_PENDING_PACKETS` of them.
+        let mut old = values.partition_point(|entry| entry.queued_at_ms < cutoff_ms);
+        let mut index = 0;
+        while index < old {
+            if !matches!(values[index].value.1, Packet::AleLayer(_)) {
+                index += 1;
+                continue;
+            }
+            if let Some(entry) = values.remove(index) {
                 expired.push(entry.value);
             }
+            old -= 1;
         }
         self.expired.fetch_add(expired.len(), Ordering::Relaxed);
         expired
     }
 
-    /// The number of packets that expired without a verdict.
+    /// The number of ALE-layer packets that expired without a verdict.
     pub fn get_expired_count(&self) -> usize {
         self.expired.load(Ordering::Relaxed)
     }

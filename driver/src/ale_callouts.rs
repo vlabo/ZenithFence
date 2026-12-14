@@ -198,6 +198,8 @@ fn ale_layer_auth_outbound(mut data: CalloutData, ale_data: AleLayerData) {
             // existed before the driver was loaded), so send an info-only event that carries the
             // process id (missing packet id, nothing to reinject) and permit. The packet layer
             // sends the real packet and applies the actual verdict after user space decides.
+            // A pended connect whose verdict timed out lands here too, when its completion
+            // classifies it again (`Device::resolve_unanswered`).
             Verdict::Undecided => {
                 if let Some(info) =
                     id_cache::build_info_only(&key, ale_data.process_id, ale_data.direction)

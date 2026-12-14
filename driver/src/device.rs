@@ -38,8 +38,12 @@ use crate::{
 /// events: the packet is blocked), so a stalled reader cannot make the queue grow without bound.
 const MAX_EVENTS: usize = 32_768;
 
-/// How long a packet waits for its verdict. User space answers in milliseconds; a packet still
-/// waiting after this is blocked, so a connect does not hang on an agent that stopped answering.
+/// How long a pended ALE-layer packet waits for its verdict. User space answers in milliseconds; a
+/// pended connection still waiting after this is released, so a connect does not hang on an agent
+/// that stopped answering: an outbound one goes on with its packets held at the packet layer, an
+/// inbound one is blocked (see `Device::resolve_unanswered`). Packet-layer copies have no timeout:
+/// nothing waits on them, so they are held until their verdict arrives (see
+/// `IdCache::pop_expired`).
 const PACKET_VERDICT_TIMEOUT_MS: u64 = 30_000;
 
 /// How often the maintenance thread runs (`maintenance`).
@@ -161,8 +165,13 @@ impl Device {
             .packet_cache
             .push((key, packet), process_id, direction, ale_layer);
 
-        // Without an event (no address to report) the packet waits until it expires.
+        // Without an event (no address to report) user space never hears of the packet. A copy from
+        // the packet layer never expires, so it is dropped here. A pended ALE operation is left to
+        // expire: completing it here, inside the classify that pended it, would reenter the classify.
         let Some(info) = info else {
+            if !ale_layer {
+                _ = self.packet_cache.pop_id(id);
+            }
             return;
         };
         // The queue filled up since the caller checked `is_backlogged`, and user space will never
@@ -174,21 +183,31 @@ impl Device {
         }
     }
 
-    /// Blocks a captured packet that user space did not answer. A pended connection that is still
-    /// undecided is failed first, so the classify its reinjection triggers blocks it; one that got
-    /// a verdict in the meantime keeps it. PASSIVE_LEVEL only: a connection held by a filter is
-    /// released by a filter reset.
+    /// Releases a pended ALE packet that user space did not answer, by reinjecting it; the classify
+    /// the reinjection triggers decides it by the cached verdict. A connection that got a verdict
+    /// in the meantime keeps it. One still undecided:
+    ///  - Outbound stays undecided. The classify permits it at the ALE layer (see
+    ///    `ale_layer_auth_outbound`) and the packet layer holds its packets, the reinjected one
+    ///    included, until user space decides. The connect goes on instead of failing as blocked
+    ///    by the firewall: an agent that resumes in time (after a sleep) lets it through, and
+    ///    otherwise the app sees its connect time out and retries.
+    ///  - Inbound is failed, so the classify blocks it.
+    ///
+    /// PASSIVE_LEVEL only: a connection held by a filter is released by a filter reset.
     fn resolve_unanswered(&self, key: Key, packet: Packet) {
-        if let Packet::AleLayer(_) = packet {
-            self.connection_cache.fail_if_undecided(&key);
-        }
-        if let Err(err) = self.inject_blocked_packet(packet) {
+        // A packet-layer copy is never unanswered for long enough to get here (`pop_expired`);
+        // dropping it would block it, as nothing waits on it.
+        let Packet::AleLayer(defer) = packet else {
+            return;
+        };
+        self.connection_cache.fail_if_undecided_inbound(&key);
+        if let Err(err) = self.reinject_ale(defer) {
             err!("failed to inject packet: {} key={}", err, key);
         }
     }
 
-    /// Blocks the packets that have waited `PACKET_VERDICT_TIMEOUT_MS` for a verdict.
-    /// PASSIVE_LEVEL only.
+    /// Releases the pended ALE-layer packets that have waited `PACKET_VERDICT_TIMEOUT_MS` for a
+    /// verdict (`resolve_unanswered`). Packet-layer copies are left waiting. PASSIVE_LEVEL only.
     fn expire_unanswered_packets(&self) {
         // The clock counts from boot, so it can be below the timeout when the driver loads early.
         // Saturating makes the cutoff 0, which no timestamp is below (pop_expired): nothing is old
@@ -200,7 +219,7 @@ impl Device {
         }
 
         err!(
-            "no verdict for {} packet(s) after {} ms, blocking them",
+            "no verdict for {} pended ALE packet(s) after {} ms, releasing them (outbound held at the packet layer, inbound blocked)",
             expired.len(),
             PACKET_VERDICT_TIMEOUT_MS
         );

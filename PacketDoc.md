@@ -95,6 +95,6 @@ Every packet will be send to User space for a decision and re-injected if allowe
 It holds information for all TCP and UDP connections. Local and destination ip addresses and ports, verdict, protocol, process id
 It also holds last active time and end time.
 
-Cache entry is removed automatically 1 minute after an end state has been set, or when it is stale: no traffic for 2 minutes for UDP, or for 3 hours for TCP. A stale entry is reported to User space as ended.
+Cache entry is removed automatically 1 minute after an end state has been set, or when it is stale: no traffic for 5 minutes for UDP, or for 2 hours 4 minutes for TCP. A stale entry is reported to User space as ended.
 
-End stat is set by Endpoint layers or Resource release layers. TCP has a reliable end from them, so its stale window only catches a missed close and is longer than Windows' default keepalive time (2 hours). UDP has no per-flow end (an unconnected socket serves many remotes and closes only when its process is done with it), so a quiet UDP flow is taken as ended; if it sends again, the packet layer has User space decide it anew.
+End stat is set by Endpoint layers or Resource release layers, when the socket closes; for UDP the resource release ends every flow on the socket's port. The stale windows are only a fallback, set to the RFC minimums for a stateful middlebox: RFC 5382 REQ-5 for TCP (Windows' default 2 hour keepalive time plus 4 minutes) and the RFC 4787 REQ-5c recommendation for UDP. For UDP the window is also the only end of a flow an unconnected socket (one that serves many remotes) stops using while it stays open. If an evicted flow sends again, the packet layer has User space decide it anew.

@@ -1,7 +1,8 @@
-"""A flow that goes quiet is never cut off. A UDP flow quiet for its stale window (2 min) is
-evicted and reported ended; a TCP connection is only evicted after its much longer window (3 h),
-since its close is reported. Either way, when an evicted flow sends again its outbound packet goes
-to the agent, which decides the flow anew, instead of being dropped by the driver."""
+"""A flow that goes quiet is never cut off. Flows end with their socket; the stale windows are only a
+fallback, at the RFC minimums: a UDP flow quiet for 5 min (RFC 4787) and a TCP connection quiet for
+2 h 4 min (RFC 5382) are evicted and reported ended. Either way, when an evicted flow sends again its
+outbound packet goes to the agent, which decides the flow anew, instead of being dropped by the
+driver."""
 from __future__ import annotations
 
 import json
@@ -13,8 +14,8 @@ import unittest
 
 from zfsim import Verdict
 
-UDP_STALE_MS = 2 * 60 * 1000
-TCP_STALE_MS = 3 * 60 * 60 * 1000
+UDP_STALE_MS = 5 * 60 * 1000
+TCP_STALE_MS = (2 * 60 + 4) * 60 * 1000
 
 # Each scenario runs in a process of its own: `Sim.advance_clock` moves the mock clock for the rest
 # of the process, which would age every other test's connections too.
@@ -91,6 +92,25 @@ class StaleTest(unittest.TestCase):
         self.assertEqual(state["after"], "permit", "its next packet must pass on its verdict")
         self.assertEqual(state["active"], 1)
 
+    def test_idle_udp_is_kept_within_its_window(self):
+        # A UDP flow quiet for less than its window (a VPN tunnel between keepalives) stays cached,
+        # nothing reports it ended, and its next datagram passes on its verdict.
+        state = run_isolated(f"""
+            with attached(accept_all) as (sim, _agent):
+                flow = Flow("udp", "10.0.0.5", 50103, "10.0.0.9", 51820)
+                assert sim.ale_connect(flow, pid=4242, payload=b"handshake").absorb
+                assert wait_verdict(sim, flow)
+                sim.drain_injected()
+                drain_events(sim)
+                sim.advance_clock({UDP_STALE_MS - 60_000})
+                sim.send(CLEAN_ENDED_CONNECTIONS)
+                ended = [e.kind for e in drain_events(sim)]
+                after = outcome(sim.packet(flow, "outbound", b"keepalive"))
+                print(json.dumps({{"ended": ended, "after": after}}))
+        """)
+        self.assertEqual(state["ended"], [], "a UDP flow within its window must not be reported ended")
+        self.assertEqual(state["after"], "permit", "its next datagram must pass on its verdict")
+
     def test_tcp_evicted_past_its_window_is_decided_again(self):
         # Past even the TCP window the connection is evicted and reported ended. Its next outbound
         # packet goes to the agent (no process id: the packet layer has none), and once the agent
@@ -106,9 +126,9 @@ class StaleTest(unittest.TestCase):
         self.assert_decided_again(state)
 
     def test_udp_evicted_after_its_window_is_decided_again(self):
-        # A UDP flow has no reported end of its own, so a quiet one is evicted after the short window
-        # and reported ended. A datagram it sends afterwards (a VPN tunnel, a call) is decided again
-        # by the agent rather than dropped.
+        # A UDP flow quiet past its window is evicted and reported ended while its socket may still
+        # be open. A datagram it sends afterwards (a VPN tunnel, a call) is decided again by the agent
+        # rather than dropped.
         state = run_isolated(f"""
             with attached(accept_all) as (sim, _agent):
                 flow = Flow("udp", "10.0.0.5", 50102, "10.0.0.9", 51820)
