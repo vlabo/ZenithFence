@@ -16,6 +16,22 @@ type PortArray<T> = [PortConnections<T>; PORT_COUT];
 /// bounds the end events it sends at once.
 const MAX_STALE_EVICTIONS: usize = 100;
 
+/// How long an ended connection stays cached, so its leftover packets still find its verdict.
+const ENDED_RETENTION_MS: u64 = Duration::from_secs(60).as_millis() as u64;
+
+/// How long a TCP connection may see no traffic before it is evicted as stale. A TCP connection
+/// has a reliable end (the endpoint closure and resource release callouts), so this only catches
+/// one whose close was missed. It is longer than Windows' default TCP keepalive time (2 hours): an
+/// idle connection is still open, and evicting one costs its owner a new decision by user space on
+/// its next packet (see the packet layer).
+const TCP_STALE_MS: u64 = Duration::from_secs(3 * 60 * 60).as_millis() as u64;
+
+/// How long a UDP flow may see no traffic before it is evicted as stale. UDP has no per-flow end:
+/// one unconnected socket serves any number of remotes, and its closure only arrives when the
+/// socket closes, often with its process. A quiet UDP flow is therefore taken as ended. If it
+/// sends again, the packet layer has user space decide it anew.
+const UDP_STALE_MS: u64 = Duration::from_secs(120).as_millis() as u64;
+
 // Selects the correct per-port slot from the tcp/udp arrays.
 fn get_port<'a, T: Connection>(
     tcp: &'a PortArray<T>,
@@ -196,45 +212,44 @@ fn ports_walk<T: Connection, F: FnMut(&T)>(
     }
 }
 
-// Removes the connections that ended over a minute ago, and evicts up to MAX_STALE_EVICTIONS
-// that saw no traffic for two minutes, running `on_stale` on each of those before it is freed,
-// holding its port's lock exclusive.
+// Removes the connections that ended over ENDED_RETENTION_MS ago, and evicts up to
+// MAX_STALE_EVICTIONS that saw no traffic for their protocol's stale window (TCP_STALE_MS,
+// UDP_STALE_MS), running `on_stale` on each of those before it is freed, holding its port's lock
+// exclusive.
 fn ports_clean_ended<T: Connection>(
     tcp: &PortArray<T>,
     udp: &PortArray<T>,
     mut on_stale: impl FnMut(&T),
 ) {
-    // Durations
-    const TWO_MINUTES: u64 = Duration::from_secs(120).as_millis() as u64;
-    const ONE_MINUTE: u64 = Duration::from_secs(60).as_millis() as u64;
-
     let now = wdk::utils::get_monotonic_ms();
     // The clock counts from boot, so it can be below these windows when the driver loads early.
     // Saturating makes the cutoff 0, which no timestamp is below: nothing is old enough yet.
-    let before_two_minutes = now.saturating_sub(TWO_MINUTES);
-    let before_one_minute = now.saturating_sub(ONE_MINUTE);
+    let ended_cutoff = now.saturating_sub(ENDED_RETENTION_MS);
 
     let mut evicted = 0;
-    for port in tcp.iter().chain(udp.iter()) {
-        if port.is_empty() {
-            continue;
+    for (ports, stale_ms) in [(tcp, TCP_STALE_MS), (udp, UDP_STALE_MS)] {
+        let stale_cutoff = now.saturating_sub(stale_ms);
+        for port in ports.iter() {
+            if port.is_empty() {
+                continue;
+            }
+            port.write(|entries| {
+                entries.retain(|entry| {
+                    let conn = &*entry.conn;
+                    if conn.has_ended() && conn.get_end_time() < ended_cutoff {
+                        return false;
+                    }
+                    if evicted < MAX_STALE_EVICTIONS
+                        && conn.get_last_accessed_time() < stale_cutoff
+                    {
+                        on_stale(conn);
+                        evicted += 1;
+                        return false;
+                    }
+                    true
+                })
+            });
         }
-        port.write(|entries| {
-            entries.retain(|entry| {
-                let conn = &*entry.conn;
-                if conn.has_ended() && conn.get_end_time() < before_one_minute {
-                    return false;
-                }
-                if evicted < MAX_STALE_EVICTIONS
-                    && conn.get_last_accessed_time() < before_two_minutes
-                {
-                    on_stale(conn);
-                    evicted += 1;
-                    return false;
-                }
-                true
-            })
-        });
     }
 }
 

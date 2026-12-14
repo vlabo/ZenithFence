@@ -19,6 +19,8 @@ trait IpVersion: Connection + Sized {
     fn get_key_from_nb(nb: &NetBuffer, direction: Direction) -> Result<Option<Key>, String>;
     fn with_connection<R>(cache: &ConnectionCache, key: &Key, f: impl FnOnce(&Self) -> R)
         -> Option<R>;
+    /// Caches an undecided outbound connection for `key`, with no process id.
+    fn add_undecided_outbound(cache: &ConnectionCache, key: &Key) -> Result<(), String>;
 }
 
 impl IpVersion for ConnectionV4 {
@@ -36,6 +38,11 @@ impl IpVersion for ConnectionV4 {
     ) -> Option<R> {
         cache.with_connection_v4(key, f)
     }
+
+    fn add_undecided_outbound(cache: &ConnectionCache, key: &Key) -> Result<(), String> {
+        cache.add_v4(ConnectionV4::from_key(key, 0, Direction::Outbound)?);
+        Ok(())
+    }
 }
 
 impl IpVersion for ConnectionV6 {
@@ -52,6 +59,11 @@ impl IpVersion for ConnectionV6 {
         f: impl FnOnce(&Self) -> R,
     ) -> Option<R> {
         cache.with_connection_v6(key, f)
+    }
+
+    fn add_undecided_outbound(cache: &ConnectionCache, key: &Key) -> Result<(), String> {
+        cache.add_v6(ConnectionV6::from_key(key, 0, Direction::Outbound)?);
+        Ok(())
     }
 }
 
@@ -213,7 +225,8 @@ fn ip_packet_layer<T: IpVersion>(
                 key.protocol,
                 smoltcp::wire::IpProtocol::Tcp | smoltcp::wire::IpProtocol::Udp
             ) {
-                // TCP and UDP always need to go through ALE layer first.
+                // TCP and UDP connections are created by the ALE layer, except for an outbound
+                // flow the cache has forgotten (below).
 
                 // Check if there is already connection object. Everything needed from it is
                 // taken while its port is locked.
@@ -263,17 +276,36 @@ fn ip_packet_layer<T: IpVersion>(
                             continue;
                         }
                     }
+                } else if matches!(direction, Direction::Inbound) {
+                    // An inbound packet without a connection continues to the ALE layer, which
+                    // creates the connection.
+                    //
+                    // TODO(stale-flows): the ALE layer only sees the first packet of a flow
+                    // Windows does not know yet. The inbound packets of an established flow the
+                    // cache has forgotten (evicted as stale, or cleared) pass it unexamined, until
+                    // the flow's next outbound packet has user space decide it again (below).
+                    // Deciding them here needs the owner, which this layer does not know.
+                    data.action_permit();
+                    return;
                 } else {
-                    // TCP and UDP always need to go through ALE layer first.
-                    if matches!(direction, Direction::Inbound) {
-                        // If it's an inbound packet and the connection is not found, continue to ALE layer
-                        data.action_permit();
-                        return;
-                    } else {
-                        // This happens when connection is closed and there are leftover packets that cannot be associated to a connection.
+                    // An outbound packet without a connection belongs to a flow the cache no
+                    // longer holds: one evicted as stale (see `clean_ended_connections`) or
+                    // cleared, whose socket is still open. While Windows keeps its own state for
+                    // the flow (a TCP connection or a connected UDP socket: as long as the socket
+                    // is open) it does not classify the flow at the ALE layer again, so this is
+                    // the only place it can be decided. Cache it undecided and send the packet to
+                    // user space like any other undecided one; dropping it here would cut the
+                    // flow off for good. The process id is unknown at this layer, so user space
+                    // resolves the owner from the tuple.
+                    //
+                    // The leftover packets of a closed connection land here too, once its cache
+                    // entry is gone; user space decides those as well.
+                    if let Err(err) = T::add_undecided_outbound(&device.connection_cache, &key) {
+                        err!("failed to add connection {}: {}", key, err);
                         data.block_and_absorb();
                         return;
                     }
+                    is_tmp_verdict = true;
                 }
             } else {
                 // Every other protocol treat as a tmp verdict.

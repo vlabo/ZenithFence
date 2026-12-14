@@ -73,9 +73,9 @@ The logic for the packet is split in two:
 
 ### TCP or UDP protocols
 
-The packet layer will not process packets that miss a cache entry:
+For packets that miss a cache entry:
 - Incoming packet: it will forward it to the ALE layer.
-- Outgoing packet: this is treated as an invalid state since the outbound ALE layer should be the entry for these packets. In practice it means the connection is already closed and these are leftover packets, so the packet is blocked and absorbed.
+- Outgoing packet: the flow is one the cache no longer holds, usually one evicted as stale while its socket is still open (see Connection Cache). Windows does not run an established flow through the ALE layer again, so the packet layer creates an undecided cache entry (without a process id, which user space resolves from the tuple) and handles the packet as a temporary verdict: it is sent to User space, which decides the flow again. Leftover packets of a closed connection whose entry is gone take the same path.
 
 For packets with a cache entry:
 - Permanent Verdict: apply the verdict.
@@ -95,6 +95,6 @@ Every packet will be send to User space for a decision and re-injected if allowe
 It holds information for all TCP and UDP connections. Local and destination ip addresses and ports, verdict, protocol, process id
 It also holds last active time and end time.
 
-Cache entry is removed automatically 1 minute after an end state has been set or after 10 minutes of inactivity.
+Cache entry is removed automatically 1 minute after an end state has been set, or when it is stale: no traffic for 2 minutes for UDP, or for 3 hours for TCP. A stale entry is reported to User space as ended.
 
-End stat is set by Endpoint layers or Resource release layers.
+End stat is set by Endpoint layers or Resource release layers. TCP has a reliable end from them, so its stale window only catches a missed close and is longer than Windows' default keepalive time (2 hours). UDP has no per-flow end (an unconnected socket serves many remotes and closes only when its process is done with it), so a quiet UDP flow is taken as ended; if it sends again, the packet layer has User space decide it anew.
