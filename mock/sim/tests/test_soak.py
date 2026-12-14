@@ -126,16 +126,16 @@ def _scripts():
             Op("resource_release", {"proto": TCP, "port": 40000, "v6": False}),  # end, reported
             Op("clean_ended"),  # reported again
         ],
-        # Questionable. get_verdict finds ENDED connections (connection_cache.rs:353), so a new
-        # connection with the same 5-tuple, within the minute the ended one is kept, gets the old
-        # verdict at ALE without the agent hearing of it (Model.ale_connect), and its traffic is
-        # counted on the ended connection, which GetConnectionsUpdate no longer reports.
-        "reused_tuple_gets_the_ended_verdict": [
+        # ZF-04, fixed. A new connection with the same 5-tuple, within the minute the ended one is
+        # kept, is a new socket: get_verdict takes the ended entry as absent at ALE, the
+        # connect pends and the agent is asked with the new pid, and adding it replaces the ended
+        # entry (Model.ale_connect, Model._add).
+        "reused_tuple_is_decided_again": [
             connect(dns, plan=5, payload=b"query"),
             Op("endpoint_close", {"key": dns, "pid": 7}),
-            connect(dns, plan=3, pid=99, payload=b"again"),  # blocked at once, no event
-            packet(dns, "outbound"),  # blocked, counted on the ended connection
-            Op("get_connections_update", {"cursor": None}),  # not reported (ended)
+            connect(dns, plan=3, pid=99, payload=b"again"),  # pends, the agent permits
+            packet(dns, "outbound"),  # permitted, counted on the new connection
+            Op("get_connections_update", {"cursor": None}),  # reported (active)
             Op("memory_stats"),
         ],
         # Questionable. Verdict 0 (Undecided) is in range, so the driver takes it (device.rs:333):
@@ -205,7 +205,7 @@ def _scripts():
 
 SCRIPT_NAMES = [
     "stale_eviction_reports_ended_again",
-    "reused_tuple_gets_the_ended_verdict",
+    "reused_tuple_is_decided_again",
     "agent_answers_undecided",
     "late_packet_verdict_overrides_update",
     "outbound_packet_without_entry",
@@ -231,8 +231,8 @@ class RegressionTests(unittest.TestCase):
         self.run_script("stale_eviction_reports_ended_again")
 
     # ZF-04 (docs/sim-findings.md)
-    def test_reused_tuple_gets_the_ended_verdict(self):
-        self.run_script("reused_tuple_gets_the_ended_verdict")
+    def test_reused_tuple_is_decided_again(self):
+        self.run_script("reused_tuple_is_decided_again")
 
     # ZF-23 (docs/sim-findings.md)
     def test_agent_answers_undecided(self):

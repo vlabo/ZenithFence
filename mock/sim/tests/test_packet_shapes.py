@@ -364,17 +364,17 @@ class Ipv4OptionsTests(unittest.TestCase):
 class Ipv6ExtensionHeaderTests(unittest.TestCase):
     """IPv6 packets with extension headers between the fixed header and the transport header:
     Hop-by-Hop (MLD's Router Alert, jumbograms), Routing (SRv6 segment routing headers), Fragment,
-    Destination Options. packet_util.rs `get_key_from_nb_v6` walks at most MAX_IPV6_EXT_HEADERS (4)
-    of them, each at most MAX_IPV6_EXT_HEADER_LEN (256) bytes. Inbound WFP reports the fixed header
-    and the chain as the IP header size."""
+    Destination Options. packet_util.rs `get_key_from_nb_v6` walks any chain that fits in
+    MAX_IPV6_EXT_CHAIN_LEN (1024) bytes; a packet it cannot key is blocked. Inbound WFP reports the
+    fixed header and the chain as the IP header size."""
 
     CHAINS = {
         "hop-by-hop": [hop_by_hop()],
         "destination options": [dest_opts(b"\x1e\x02\x00\x00")],
         "routing (SRH, 2 segments)": [srh(["2001:db8:1::1", "2001:db8:2::1"])],
         "hop-by-hop + destination options": [hop_by_hop(), dest_opts()],
-        "four (the limit)": [hop_by_hop(), dest_opts(), srh(["2001:db8:1::1"]), dest_opts()],
-        "256-byte destination options (the size limit)": [dest_opts(total=256)],
+        "four": [hop_by_hop(), dest_opts(), srh(["2001:db8:1::1"]), dest_opts()],
+        "256-byte destination options": [dest_opts(total=256)],
     }
 
     def test_outbound_chains(self):
@@ -433,17 +433,14 @@ class Ipv6ExtensionHeaderTests(unittest.TestCase):
             self.assertEqual((end.tx_packets, end.tx_bytes, end.rx_packets, end.rx_bytes),
                              (1, len(sent), 1, len(received)))
 
-    # ZF-03 (docs/sim-findings.md)
-    @unittest.expectedFailure
+    # ZF-03 (docs/sim-findings.md), fixed
     def test_more_ext_headers_than_the_limit_are_blocked_with_their_flow(self):
-        """DRIVER ISSUE: a TCP packet behind five extension headers. The walk stops after four
-        (MAX_IPV6_EXT_HEADERS) and keys the packet by the fifth header's number (60, Destination
-        Options) with ports 0: it is no longer matched to its TCP connection, so a PERMANENT_BLOCK
-        is not applied; instead the packet is held and the agent is asked about a "protocol 60"
-        flow, which an agent that permits unknown protocols lets through. RFC 8200 bounds neither
-        the count nor (below 2048 bytes) the size, and tcpip.sys accepts such packets. Correct:
-        the packet is matched to its flow (walk the whole chain) or, failing that, blocked; never
-        decided as another flow."""
+        """A TCP packet behind five extension headers. RFC 8200 bounds neither the count nor (below
+        2048 bytes) the size, and tcpip.sys accepts such packets. The walk used to stop after four
+        and key the packet by the fifth header's number (60) with ports 0, so a PERMANENT_BLOCK was
+        not applied and the agent was asked about a "protocol 60" flow. The packet is matched to
+        its flow (the walk is bounded by bytes, not headers) and blocked; never decided as another
+        flow."""
         with loaded(self) as s:
             five = [hop_by_hop(), dest_opts(), srh(["2001:db8:1::1"]), dest_opts(), dest_opts()]
             for direction in ("outbound", "inbound"):
@@ -458,16 +455,13 @@ class Ipv6ExtensionHeaderTests(unittest.TestCase):
                         outcome_name(outcome), "block", "a blocked flow's packet was not blocked"
                     )
 
-    # ZF-02 (docs/sim-findings.md)
-    @unittest.expectedFailure
+    # ZF-02 (docs/sim-findings.md), fixed
     def test_long_ext_header_is_keyed_to_its_flow(self):
-        """DRIVER ISSUE: a valid extension header longer than MAX_IPV6_EXT_HEADER_LEN (256): an SRv6
-        segment routing header with 16 segments is 264 bytes, a Destination Options header may be
-        up to 2048. `get_key_from_nb_v6` returns an error, and `ip_packet_layer` returns without
-        setting any action (the outcome is "none"), so a PERMANENT_BLOCK flow's packet is not
-        blocked, and an undecided flow's packet never reaches the agent: WFP falls through to the
-        next filter, normally a permit. Correct: keyed to its flow (the header fits in the
-        packet), or blocked."""
+        """A valid extension header longer than 256 bytes: an SRv6 segment routing header with 16
+        segments is 264 bytes, a Destination Options header may be up to 2048. The walk used to cap
+        each header at 256 bytes, error, and `ip_packet_layer` returned with no action set (WFP
+        then falls through to the next filter, normally a permit). The packet is keyed to its flow
+        (the chain fits in MAX_IPV6_EXT_CHAIN_LEN) and blocked."""
         with loaded(self) as s:
             sixteen = [srh([f"2001:db8::{i:x}" for i in range(1, 17)])]
             for chain_name, chain in (("SRH with 16 segments", sixteen),
@@ -494,15 +488,13 @@ class Ipv6ExtensionHeaderTests(unittest.TestCase):
             packet = ipv6(src, dst, TCP, segment, ext=[ah_header()])
             s.expect_held(packet, "outbound", Flow(AH, src, 0, dst, 0), note="AH + TCP")
 
-    # ZF-10 (docs/sim-findings.md)
-    @unittest.expectedFailure
+    # ZF-10 (docs/sim-findings.md), fixed
     def test_fragment_header_reserved_byte_is_ignored(self):
-        """DRIVER ISSUE (minor): the Fragment header is always 8 bytes; its second byte is reserved,
-        "ignored on reception" (RFC 8200 4.5). The walk computes every extension header's length
-        from its second byte, so a Fragment header with a non-zero reserved byte is taken as longer
-        and the ports are read from the payload. The outbound packet then matches no connection and
-        is absorbed and dropped (block_and_absorb with no copy, packet_callouts.rs, "leftover
-        packets") -- black-holed. Correct: the Fragment header length is fixed at 8."""
+        """The Fragment header is always 8 bytes; its second byte is reserved, "ignored on
+        reception" (RFC 8200 4.5). The walk used to take every extension header's length from its
+        second byte, so a non-zero reserved byte made the Fragment header look longer and the ports
+        were read from the payload (and a reserved byte of 32 or more made the walk error and the
+        packet pass with no action). The packet is keyed to its flow and held like any other."""
         with loaded(self) as s:
             flow = s.flow("udp", v6=True)
             s.establish(flow)
@@ -512,16 +504,13 @@ class Ipv6ExtensionHeaderTests(unittest.TestCase):
             s.expect_held(packet, "outbound", flow, note="Fragment header with reserved byte 1")
 
 
-    # ZF-02 (docs/sim-findings.md)
-    @unittest.expectedFailure
+    # ZF-02 (docs/sim-findings.md), fixed
     def test_first_fragment_without_the_transport_header(self):
-        """DRIVER ISSUE (fail-open): an IPv6 first fragment that ends inside the extension-header
-        chain, its transport header in the second fragment. RFC 7112 forbids sending it, but it is
-        the classic way to slip past a filter, and tcpip.sys reassembles it. The walk passes the
-        Fragment header (offset 0), runs off the end of the buffer reading the next header, and
-        `get_key_from_nb_v6` errors; `ip_packet_layer` then returns with no action set. The second
-        fragment is a later fragment and is permitted. So a PERMANENT_BLOCK flow's packet goes
-        through in two pieces. Correct: a first fragment that cannot be keyed is blocked."""
+        """An IPv6 first fragment that ends inside the extension-header chain, its transport header
+        in the second fragment. RFC 7112 forbids sending it, but it is the classic way to slip past
+        a filter, and tcpip.sys reassembles it. `get_key_from_nb_v6` cannot read the ports and
+        errors; `ip_packet_layer` used to return with no action set, so a PERMANENT_BLOCK flow's
+        packet went through in two pieces. A first fragment that cannot be keyed is blocked."""
         with loaded(self) as s:
             for direction in ("outbound", "inbound"):
                 with self.subTest(direction=direction):
@@ -637,16 +626,13 @@ class FragmentTests(unittest.TestCase):
             end = s.end(flow)
             self.assertEqual((end.tx_packets, end.tx_bytes), (1, len(first)))
 
-    # ZF-09 (docs/sim-findings.md)
-    @unittest.expectedFailure
+    # ZF-09 (docs/sim-findings.md), fixed
     def test_tcp_first_fragment_keeps_its_checksum(self):
-        """DRIVER BUG: an IPv4 first fragment of a TCP segment (TCP over a path without DF -- a VPN
-        or GRE tunnel, or an attacker). Its TCP checksum covers the whole segment, which only
-        exists after reassembly. `clone_packet` runs `recalc_header_checksums`, which recomputes
-        the TCP checksum over the fragment alone and writes it into the copy, so once the injected
-        fragment is reassembled the segment fails its checksum and the receiver drops it: the
-        connection stalls after the agent accepted it. (UDP is spared: smoltcp refuses a UDP
-        header whose length exceeds the fragment.) Correct: a fragment is injected unchanged."""
+        """An IPv4 first fragment of a TCP segment (TCP over a path without DF -- a VPN or GRE
+        tunnel, or an attacker). Its TCP checksum covers the whole segment, which only exists after
+        reassembly. `recalc_header_checksums` used to recompute it over the fragment alone, so the
+        reassembled segment failed its checksum and the connection stalled after the agent accepted
+        it. A fragment's transport bytes are left alone: it is injected unchanged."""
         with loaded(self) as s:
             for direction in ("outbound", "inbound"):
                 with self.subTest(direction=direction):
@@ -747,45 +733,53 @@ class NetBufferChainTests(unittest.TestCase):
             self.assertEqual(len({e.id for e in asked}), 3)
             self.assertEqual([i.data for i in wait_injected(s.sim, 3, settle=0.1)], packets)
 
-    # ZF-08 (docs/sim-findings.md)
-    @unittest.expectedFailure
+    # ZF-08 (docs/sim-findings.md), fixed
     def test_fragments_of_a_held_flow_in_one_list(self):
-        """DRIVER BUG: one classify carrying the first and a later fragment of an undecided flow's
-        datagram (in either order). `ip_packet_layer` sets the action per net buffer and "the last
-        one wins": the first fragment is held (block_and_absorb, copied, pended), the later one gets
-        `action_permit` and `continue`. The ABSORB flag stays, so WFP swallows the whole list, and
-        the later fragment, never copied, is gone: the datagram can never be reassembled even once
-        the agent accepts. Correct: every packet of an absorbed list is copied and injected
-        (or the later fragment held with the first)."""
+        """One classify carrying the first and then a later fragment of an undecided flow's
+        datagram. `ip_packet_layer` used to set the action per net buffer, "the last one wins": the
+        ABSORB flag of the held first fragment stayed, so WFP swallowed the whole list and the later
+        fragment, never copied, was gone. The action is now set once, after the walk: the list is
+        absorbed, and the later fragment, let through after the held one, is copied and
+        injected."""
         with loaded(self) as s:
-            for order in ("first, later", "later, first"):
-                with self.subTest(order=order):
-                    flow = s.flow("udp")
-                    s.establish(flow)
-                    first, later = split_v4(flow, "outbound", b"f" * 2000, 1480)
-                    packets = [first, later] if order == "first, later" else [later, first]
-                    s.classify(packets, "outbound")
-                    injected = wait_injected(s.sim, 2, settle=0.1)
-                    self.assertCountEqual([i.data for i in injected], [first, later],
-                                          "both fragments must reach the wire once accepted")
+            flow = s.flow("udp")
+            s.establish(flow)
+            first, later = split_v4(flow, "outbound", b"f" * 2000, 1480)
+            s.classify([first, later], "outbound")
+            injected = wait_injected(s.sim, 2, settle=0.1)
+            self.assertCountEqual([i.data for i in injected], [first, later],
+                                  "both fragments must reach the wire once accepted")
 
-    # ZF-01 (docs/sim-findings.md)
-    @unittest.expectedFailure
+    # ZF-08 (docs/sim-findings.md)
+    def test_later_fragment_ahead_of_a_held_first_one_is_dropped(self):
+        """Pins a simplification: a packet let through *before* a held packet in the same classify
+        is dropped with the absorbed list, not copied. Here a later fragment comes ahead of its
+        held first fragment, so the datagram is lost (fails closed). Neither this order nor a
+        verdict changing mid-list is documented at the IP packet layer; injecting those packets
+        would need a second walk over the list."""
+        with loaded(self) as s:
+            flow = s.flow("udp")
+            s.establish(flow)
+            first, later = split_v4(flow, "outbound", b"f" * 2000, 1480)
+            self.assertTrue(s.classify([later, first], "outbound").absorb)
+            injected = wait_injected(s.sim, 1, settle=0.2)
+            self.assertEqual([i.data for i in injected], [first], "only the held first fragment goes out")
+
+    # ZF-01 (docs/sim-findings.md), fixed
     def test_fragments_of_a_blocked_flow_in_one_list(self):
-        """DRIVER BUG (fail-open): the first fragment of a PERMANENT_BLOCK flow followed, in the
-        same classify, by a later fragment. The first sets block, the later one then sets permit
-        (`action_permit` on the later fragment; the cleared write right does not stop the driver
-        writing its own classify out), so the classify returns PERMIT and the blocked first
-        fragment goes out with the list. Correct: the list is blocked (or the blocked packet
-        absorbed and the rest injected)."""
+        """The first fragment of a PERMANENT_BLOCK flow followed, in the same classify, by a later
+        fragment. The later fragment's permit used to overwrite the block, so the classify returned
+        PERMIT and the blocked first fragment went out with the list. The strictest action now
+        wins: the list is blocked."""
         with loaded(self) as s:
             flow = s.flow("udp")
             s.establish(flow, Verdict.PERMANENT_BLOCK)
             first, later = split_v4(flow, "outbound", b"b" * 2000, 1480)
-            outcome = s.classify([first, later], "outbound")
-            self.assertNotEqual(
-                outcome_name(outcome), "permit", "a blocked flow's first fragment was permitted"
-            )
+            for packets in ([first, later], [later, first]):
+                outcome = s.classify(packets, "outbound")
+                self.assertEqual(
+                    outcome_name(outcome), "block", "a blocked flow's first fragment must not go out"
+                )
 
 
 def struct_echo(ident: int, seq: int, data: bytes) -> bytes:

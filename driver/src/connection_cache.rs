@@ -130,6 +130,8 @@ fn ports_clear<T: Connection>(tcp: &PortArray<T>, udp: &PortArray<T>) {
 
 // Adds a connection to its port. If an equal one is already present, its
 // last-accessed time and bandwidth are updated instead of inserting a duplicate.
+// An equal one that has ended is replaced: a new socket reused the tuple, and the
+// ended connection's end was already reported.
 //
 // The duplicate check and the publish both run under the port write lock, so
 // concurrent adds of the same connection collapse to a single entry. This
@@ -144,24 +146,29 @@ fn add_connection<T: Connection>(tcp: &PortArray<T>, udp: &PortArray<T>, new: T)
     // Allocated before the lock is taken.
     let new = Entry::new(Box::new(new));
 
-    port.write(|entries| {
-        // If the connection is already present, fold the new observation into it instead of
-        // inserting a duplicate.
-        if let Some(entry) = entries.iter().find(|entry| entry.key == new.key) {
-            // Refresh last-accessed and accumulate bandwidth so no traffic
-            // accounting is lost. Identity, verdict and process id are left
-            // untouched — the existing connection stays authoritative.
-            entry
-                .conn
-                .set_last_accessed_time(new.conn.get_last_accessed_time());
-            entry
-                .conn
-                .get_bandwidth_usage()
-                .add_from(new.conn.get_bandwidth_usage());
-            return;
+    // The entry left over (the replaced ended one, or the unused new one) is freed after the
+    // port's lock is released.
+    let _unused: Option<Entry<T>> = port.write(|entries| {
+        let Some(entry) = entries.iter_mut().find(|entry| entry.key == new.key) else {
+            entries.push(new);
+            return None;
+        };
+        if entry.conn.has_ended() {
+            // Replaced in place, so the walk order (eviction cap, updates) is unchanged.
+            return Some(core::mem::replace(entry, new));
         }
-
-        entries.push(new);
+        // The connection is already present: fold the new observation into it instead of
+        // inserting a duplicate. Refresh last-accessed and accumulate bandwidth so no traffic
+        // accounting is lost. Identity, verdict and process id are left untouched — the
+        // existing connection stays authoritative.
+        entry
+            .conn
+            .set_last_accessed_time(new.conn.get_last_accessed_time());
+        entry
+            .conn
+            .get_bandwidth_usage()
+            .add_from(new.conn.get_bandwidth_usage());
+        Some(new)
     });
 }
 
@@ -349,12 +356,21 @@ impl ConnectionCache {
     }
 
     /// The verdict of the connection matching `key`, including redirect matches. Refreshes the
-    /// last-accessed time.
+    /// last-accessed time. A connection that has ended has no verdict here: the ALE layer only
+    /// classifies a flow that is open, so an ended connection's tuple seen there belongs to a new
+    /// socket reusing it, to be decided on its own. Late packets of the ended connection still
+    /// get its verdict at the packet layer (`with_connection_v4` / `_v6`).
     pub fn get_verdict(&self, key: &Key) -> Option<Verdict> {
+        fn verdict<T: Connection>(conn: &T) -> Option<Verdict> {
+            if conn.has_ended() {
+                return None;
+            }
+            Some(conn.get_verdict())
+        }
         if key.is_ipv6() {
-            with_exact_or_redirect(&self.tcp_v6, &self.udp_v6, key, Connection::get_verdict)
+            with_exact_or_redirect(&self.tcp_v6, &self.udp_v6, key, verdict)?
         } else {
-            with_exact_or_redirect(&self.tcp_v4, &self.udp_v4, key, Connection::get_verdict)
+            with_exact_or_redirect(&self.tcp_v4, &self.udp_v4, key, verdict)?
         }
     }
 

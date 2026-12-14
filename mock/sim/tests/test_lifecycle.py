@@ -420,21 +420,16 @@ class ReuseTests(unittest.TestCase):
 
         return answer_by(decide), seen
 
-    # ZF-04 (docs/sim-findings.md)
-    @unittest.expectedFailure
+    # ZF-04 (docs/sim-findings.md), fixed
     def test_reuse_after_close_is_decided_again(self):
-        """ISSUE (driver bug, high): `ConnectionCache::get_verdict` returns ENDED connections
-        (connection_cache.rs:332, `find_exact` has no `has_ended()` check), and the ALE callouts
-        take any hit as "connection already known" (ale_callouts.rs:191 / 315). So a new socket
-        reusing the 5-tuple of a connection closed less than a minute ago is never pended: ALE
-        applies the old connection's verdict, the agent is not told (no event, no pid of the new
-        process), and the cache keeps the entry ended, so it is not active and is removed by the
-        next CleanEndedConnections after its minute, after which the packet layer has the agent
-        decide the still open flow again, but without the pid the ALE classify carried. Here the
-        old verdict was a block and the agent would
-        now allow it. Expected: a new, non-reauthorized ALE classify of an ended tuple is a new
-        connection; it pends and the agent decides it. (Late packets at the packet layer should
-        still see the ended verdict; see test_late_packets_after_close_keep_the_verdict.)"""
+        """A new socket reusing the 5-tuple of a connection closed less than a minute ago. The ALE
+        callouts used to take the ended cache entry as "connection already known": the old verdict
+        was applied, the agent was not told (no event, no pid of the new process), and the entry
+        stayed ended. `get_verdict` now takes an ended connection as absent, so the
+        connect pends, the agent decides it with the new pid, and
+        adding it replaces the ended entry. Here the old verdict was a block and the agent now
+        allows it. (Late packets at the packet layer still see the ended verdict; see
+        test_late_packets_after_close_keep_the_verdict.)"""
         flows = [
             ("outbound", Flow("udp", "10.0.0.5", 123, "192.0.2.123", 123)),
             ("outbound", Flow("udp", "fd00::5", 123, "2001:db8::123", 123)),
@@ -458,13 +453,11 @@ class ReuseTests(unittest.TestCase):
                 self.assertEqual(wait_verdict(sim, flow), Verdict.PERMANENT_ACCEPT)
                 self.assertEqual(sim.active_conn_count, 1, "the new connection is active")
 
-    # ZF-04 (docs/sim-findings.md)
-    @unittest.expectedFailure
+    # ZF-04 (docs/sim-findings.md), fixed
     def test_reuse_after_release_is_decided_again(self):
-        """ISSUE (driver bug, high; same root cause as test_reuse_after_close_is_decided_again):
-        after the port is released and bound again by a new socket that talks to the same peer,
-        the new connection silently inherits the released one's verdict. Expected: it pends and
-        the agent decides."""
+        """After the port is released and bound again by a new socket that talks to the same peer,
+        the new connection used to inherit the released one's verdict silently (the same cause as
+        test_reuse_after_close_is_decided_again). It pends and the agent decides."""
         policy, _seen = self.changing_mind()
         with attached(policy) as (sim, _agent):
             flow = Flow("udp", "10.0.0.5", 27015, "198.51.100.27", 27015)

@@ -425,14 +425,18 @@ class Model:
             return key.rport == PM_SPN_PORT and key.local == key.remote
         return False
 
-    def lookup(self, key: Key) -> Conn | None:
+    def lookup(self, key: Key, ended_absent: bool = False) -> Conn | None:
         """`with_exact_or_redirect` (connection_cache.rs:109): the exact connection, else (only
         for remote port 53 / 717, :87) the first redirected one on the port the key belongs to.
-        Refreshes the last-accessed time (:118). Used by get_verdict (ALE, `Sim.verdict_for`) and
-        the packet layer."""
+        Refreshes the last-accessed time (:118). Used by get_verdict (ALE), `Sim.verdict_for`
+        (with_connection) and the packet layer. `ended_absent` is get_verdict: an ended connection
+        has no verdict there, so it counts as absent."""
         conn = self.find_exact(key)
         if conn is None and key.rport in (PM_DNS_PORT, PM_SPN_PORT):
             conn = next((c for c in self._slot(key) or () if self._redirect_equals(c, key)), None)
+        if conn is not None and ended_absent and conn.ended:
+            self._access(conn)  # get_verdict refreshes it before looking at it
+            return None
         if conn is not None:
             self._access(conn)
         return conn
@@ -444,14 +448,19 @@ class Model:
 
     def _add(self, key: Key, direction: str, pid: int, verdict: int = 0) -> Conn:
         """`add_connection` (connection_cache.rs:139): a new entry, last-accessed = now; an exact
-        duplicate only gets its time refreshed (the existing one stays authoritative)."""
+        duplicate that has not ended only gets its time refreshed (the existing one stays
+        authoritative); an ended one is replaced in place (a new socket reused the tuple)."""
         existing = self.find_exact(key)
-        if existing is not None:
+        if existing is not None and not existing.ended:
             self._access(existing)
             return existing
         conn = Conn(key, direction, pid, verdict)
         self._access(conn)
-        self.slots.setdefault((key.v6, key.proto, key.lport), []).append(conn)
+        slot = self.slots.setdefault((key.v6, key.proto, key.lport), [])
+        if existing is not None:
+            slot[next(i for i, c in enumerate(slot) if c is existing)] = conn
+        else:
+            slot.append(conn)
         return conn
 
     def _info_only(self, key: Key, pid: int, direction: str) -> None:
@@ -498,7 +507,7 @@ class Model:
         if self.shut:  # :174 never pend once the teardown started
             x.outcome = "permit"
             return
-        conn = self.lookup(key)  # :191 get_verdict, ended connections included
+        conn = self.lookup(key, ended_absent=True)  # :191 get_verdict, ended connections absent
         if conn is not None:
             v = conn.verdict
             if v == 0:  # :203 undecided: info-only event, permit; the packet layer holds packets
@@ -533,7 +542,7 @@ class Model:
         if self.shut:  # :300
             x.outcome = "permit"
             return
-        conn = self.lookup(key)  # :317
+        conn = self.lookup(key, ended_absent=True)  # :317
         packet = ip_packet(key.proto, key.remote, key.local, key.rport, key.lport, payload)
         if conn is not None:
             v = conn.verdict
@@ -788,8 +797,8 @@ class Model:
         self.pending.clear()
 
     def probe(self, key: Key) -> int | None:
-        """`Sim.verdict_for` (mock/harness api.rs:342) is get_verdict: a lookup that refreshes
-        the last-accessed time like any other."""
+        """`Sim.verdict_for` (mock/harness api.rs) is with_connection: a lookup that refreshes
+        the last-accessed time like any other, ended connections included."""
         conn = self.lookup(key)
         return None if conn is None else conn.verdict
 

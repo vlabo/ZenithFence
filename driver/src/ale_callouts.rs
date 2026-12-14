@@ -187,7 +187,9 @@ fn ale_layer_auth_outbound(mut data: CalloutData, ale_data: AleLayerData) {
 
     let key = ale_data.as_key();
 
-    // Check if connection is already in cache.
+    // Check if connection is already in cache. An ended connection counts as absent: its tuple
+    // here belongs to a new socket reusing it (a fixed port, SO_REUSEADDR) within the minute the
+    // ended entry is kept, and adding the new connection replaces the ended entry.
     let verdict = device.connection_cache.get_verdict(&key);
 
     // Connection already in cache.
@@ -313,7 +315,9 @@ fn ale_layer_auth_inbound(mut data: CalloutData, ale_data: AleLayerData) {
 
     let key = ale_data.as_key();
 
-    // Check if connection is already in cache.
+    // Check if connection is already in cache. An ended connection counts as absent: its tuple
+    // here belongs to a new socket reusing it (a fixed port, SO_REUSEADDR) within the minute the
+    // ended entry is kept, and adding the new connection replaces the ended entry.
     let verdict = device.connection_cache.get_verdict(&key);
 
     // Connection already in cache.

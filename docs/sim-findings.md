@@ -38,16 +38,16 @@ findings depend on:
 
 | ID | Finding | Kind | Severity | Tests | Checked |
 |---|---|---|---|---|---|
-| [ZF-01](#zf-01) | A later IP fragment in the same classify turns a block into a permit | Driver bug, fail-open | High | 1 failing | Code |
-| [ZF-02](#zf-02) | A packet whose key cannot be parsed gets no action at all | Driver bug, fail-open | High | 2 failing | Code |
-| [ZF-03](#zf-03) | More than 4 IPv6 extension headers: keyed as the wrong flow | Driver bug, fail-open | Medium-high | 1 failing | Code |
-| [ZF-04](#zf-04) | A new socket on a recently closed 5-tuple inherits the old verdict | Driver bug | High | 2 failing, 1 pinned | Code |
+| [ZF-01](#zf-01) | **Fixed** (`fix/idle-flow-eviction`): a later IP fragment in the same classify turned a block into a permit | Driver bug, fail-open | High | 1 regression | Code |
+| [ZF-02](#zf-02) | **Fixed** (`fix/idle-flow-eviction`): a packet whose key could not be parsed got no action at all | Driver bug, fail-open | High | 2 regression | Code |
+| [ZF-03](#zf-03) | **Fixed** (`fix/idle-flow-eviction`): more than 4 IPv6 extension headers were keyed as the wrong flow | Driver bug, fail-open | Medium-high | 1 regression | Code |
+| [ZF-04](#zf-04) | **Fixed** (`fix/idle-flow-eviction`): a new socket on a recently closed 5-tuple inherited the old verdict | Driver bug | High | 3 regression | Code |
 | [ZF-05](#zf-05) | **Fixed** (`fix/idle-flow-eviction`): an idle TCP connection was evicted after 2 minutes | Driver bug | High | 1 regression | Code |
 | [ZF-06](#zf-06) | Endpoint closure ends an already ended connection again | Driver bug | Low-medium | 2 failing | Code |
 | [ZF-07](#zf-07) | Stale eviction reports an ended connection ended again | Driver bug | Medium | 3 failing | Code |
-| [ZF-08](#zf-08) | A held flow's later fragment in the same classify is lost | Driver bug | Medium | 1 failing | Code |
-| [ZF-09](#zf-09) | The TCP checksum is recomputed over a lone first fragment | Driver bug | Medium | 1 failing | Test only |
-| [ZF-10](#zf-10) | The IPv6 Fragment header's reserved byte is read as its length | Driver bug | Low | 1 failing | Test only |
+| [ZF-08](#zf-08) | **Fixed** (`fix/idle-flow-eviction`): a held flow's later fragment in the same classify was lost | Driver bug | Medium | 1 regression | Code |
+| [ZF-09](#zf-09) | **Fixed** (`fix/idle-flow-eviction`): the TCP checksum was recomputed over a lone first fragment | Driver bug | Medium | 1 regression | Code |
+| [ZF-10](#zf-10) | **Fixed** (`fix/idle-flow-eviction`): the IPv6 Fragment header's reserved byte was read as its length | Driver bug | Low | 1 regression | Code |
 | [ZF-11](#zf-11) | An event split across two reads can get a torn payload | Driver bug | Low | 1 failing | Code |
 | [ZF-12](#zf-12) | Log lines added during a flush are lost and leaked | Driver bug | Low | 2 failing | Code |
 | [ZF-13](#zf-13) | A failed filter removal at shutdown leaves filters with no callout | Driver bug | Medium-low | 1 failing | Code |
@@ -81,51 +81,56 @@ findings depend on:
 ## Driver: fail-open
 
 ### ZF-01
-**A later IP fragment in the same classify turns a block into a permit.**
+**Fixed on `fix/idle-flow-eviction`.** **A later IP fragment in the same classify turned a block into a permit.**
 
 - **Where:** [packet_callouts.rs:162](../driver/src/packet_callouts.rs#L162) (the classify's single action is set per net buffer: "the last one wins") and [packet_callouts.rs:197-200](../driver/src/packet_callouts.rs#L197) (a later fragment, `Ok(None)`, sets `action_permit` and continues).
 - **What happens:** one classify carries a PERMANENT_BLOCK flow's first fragment, then a later fragment. The first sets block, the later one sets permit, and the classify returns PERMIT. The blocked fragment goes out with the list.
 - **Expected:** the list is blocked, or the blocked packet absorbed and the rest injected.
-- **Failing test:** `test_packet_shapes.py` `NetBufferChainTests.test_fragments_of_a_blocked_flow_in_one_list`
-- **Investigate:**
-  - Does WFP really indicate several fragments of one datagram in one classify at the IP packet layer? This decides whether it's reachable.
-  - The same "last one wins" loop is behind [ZF-08](#zf-08).
+- **Fix:** `ip_packet_layer` ([packet_callouts.rs](../driver/src/packet_callouts.rs)) decides each net buffer first (`NbAction`: Permit, Block or Absorb) and sets the classify's action once, after the walk, the strictest winning: any Absorb gives block and absorb, otherwise any Block gives block, otherwise permit. The same change fixes [ZF-08](#zf-08).
+- **Regression test:** `test_packet_shapes.py` `NetBufferChainTests.test_fragments_of_a_blocked_flow_in_one_list` (both orders)
+- **Still to check:** whether WFP really indicates several fragments of one datagram in one classify at the IP packet layers. Microsoft documents NBL chains only at the stream layer and for forward-path fragment groups, and several NET_BUFFERs in one NBL only for outgoing data; whether outbound fragments share an NBL is not documented. This decides whether it was reachable.
 
 ### ZF-02
-**A packet whose key cannot be parsed gets no action at all.**
+**Fixed on `fix/idle-flow-eviction`.** **A packet whose key could not be parsed got no action at all.**
 
 - **Where:** [packet_callouts.rs:201-204](../driver/src/packet_callouts.rs#L201). `get_key` returning `Err` logs with `warn!` and returns without setting an action. `warn!` is below `LOG_LEVEL` (Error), so nothing is logged either.
 - **Reached by:**
   - an IPv6 extension header longer than `MAX_IPV6_EXT_HEADER_LEN` (256) ([packet_util.rs:401](../driver/src/packet_util.rs#L401), [:467](../driver/src/packet_util.rs#L467)), such as an SRv6 header with 16 segments (264 bytes) or Destination Options up to 2048 bytes;
   - an IPv6 first fragment that ends inside the extension-header chain (RFC 7112 forbids sending it, but it is the classic way past a filter; tcpip.sys reassembles it).
 - **What happens:** with no action set, WFP falls through to the next filter, normally a permit. A blocked flow's packet passes, and an undecided flow's packet never reaches the agent. For the fragment case, the later fragment is then permitted (ZF-01's path), so the packet gets through in two pieces.
-- **Expected:** a packet that cannot be keyed is blocked (or keyed correctly).
-- **Failing tests:**
+- **Fix:** both halves.
+  - A key error is now a Block decision for that net buffer (`net_buffer_action` in [packet_callouts.rs](../driver/src/packet_callouts.rs)): a plain block, nothing copied or held. It stays `warn!`, so crafted packets cannot flood the log.
+  - The per-header 256-byte cap is gone (see [ZF-03](#zf-03)), so a long header that fits in the chain budget is keyed to its flow.
+- **Regression tests:**
   - `test_packet_shapes.py` `Ipv6ExtensionHeaderTests.test_long_ext_header_is_keyed_to_its_flow`
   - `test_packet_shapes.py` `Ipv6ExtensionHeaderTests.test_first_fragment_without_the_transport_header`
 
 ### ZF-03
-**More than 4 IPv6 extension headers: the packet is keyed as the wrong flow.**
+**Fixed on `fix/idle-flow-eviction`.** **More than 4 IPv6 extension headers: the packet was keyed as the wrong flow.**
 
 - **Where:** [packet_util.rs:397](../driver/src/packet_util.rs#L397) (`MAX_IPV6_EXT_HEADERS = 4`) and the walk at [packet_util.rs:444](../driver/src/packet_util.rs#L444).
 - **What happens:** TCP behind 5 extension headers. The walk stops after 4 and keys the packet by the 5th header's number (60) with ports 0. The flow's PERMANENT_BLOCK is not applied; the agent is asked about a "protocol 60" flow instead. RFC 8200 does not bound the count, and tcpip.sys accepts such packets.
-- **Expected:** walk the whole chain, or block a packet the walk gives up on.
-- **Failing test:** `test_packet_shapes.py` `Ipv6ExtensionHeaderTests.test_more_ext_headers_than_the_limit_are_blocked_with_their_flow`
+- **Fix:** `get_key_from_nb_v6` ([packet_util.rs](../driver/src/packet_util.rs)) bounds the walk by bytes (`MAX_IPV6_EXT_CHAIN_LEN` = 1024, the same stack buffer as before) instead of by header count and per-header size. A packet with extension headers is copied once and walked in that copy; a chain that does not fit is an error (blocked, [ZF-02](#zf-02)), never a key for another protocol. The Linux eBPF parser (`key.h`, outside this repo) has the same walk and still needs the change.
+- **Regression test:** `test_packet_shapes.py` `Ipv6ExtensionHeaderTests.test_more_ext_headers_than_the_limit_are_blocked_with_their_flow`
 
 ## Driver: connection cache
 
 ### ZF-04
-**A new socket on a recently closed 5-tuple inherits the old verdict.**
+**Fixed on `fix/idle-flow-eviction`.** **A new socket on a recently closed 5-tuple inherited the old verdict.**
 
 - **Where:**
   - [connection_cache.rs:49](../driver/src/connection_cache.rs#L49) `find_exact` and [:332](../driver/src/connection_cache.rs#L332) `get_verdict` return ENDED connections.
   - The ALE callouts take any hit as "already known": [ale_callouts.rs:191](../driver/src/ale_callouts.rs#L191) (outbound), [:315](../driver/src/ale_callouts.rs#L315) (inbound).
 - **What happens:** for a minute after a close or port release, a new connect or accept on the same 5-tuple is decided by the old verdict. The agent never hears about the new socket or its pid. The entry stays ended, so it is dropped by the next CleanEndedConnections. On `main` the new flow's outbound packets were then dropped; on `fix/idle-flow-eviction` the next one goes to the agent as a new flow, but with no pid (the packet layer has none), so the agent still never learns which process owns it.
-- **Expected:** a new, non-reauthorized ALE classify of an ended tuple pends and is decided again. Late packets of the old flow at the packet layer should still get the old verdict.
-- **Failing tests:**
+- **Fix:** both halves, in [connection_cache.rs](../driver/src/connection_cache.rs) and [ale_callouts.rs](../driver/src/ale_callouts.rs).
+  - `get_verdict`, which only the ALE auth callouts use, takes an ended connection as absent, so the new socket pends and the agent decides it with its pid.
+  - `add_connection` replaces an ended entry with the same key in place (freed after the port lock is released), instead of folding the new connection into it.
+  - Late packets of the old flow at the packet layer still get the old verdict until the new connection replaces the entry.
+- **Not covered:** inbound on a real system the IP packet layer runs before ALE recv-accept. If the ended inbound connection was PermanentBlock or Drop, the first packet of a new inbound flow on the same tuple is still blocked at the packet layer for up to the minute the entry is kept, before ALE sees it. This fails closed; the sim's `ale_accept` does not run the packet layer first.
+- **Regression tests:**
   - `test_lifecycle.py` `ReuseTests.test_reuse_after_close_is_decided_again`
   - `test_lifecycle.py` `ReuseTests.test_reuse_after_release_is_decided_again`
-- **Pinned:** `test_soak.py` `RegressionTests.test_reused_tuple_gets_the_ended_verdict`
+  - `test_soak.py` `RegressionTests.test_reused_tuple_is_decided_again`
 
 ### ZF-05
 **Fixed on `fix/idle-flow-eviction`** (b69f805, 43de02f). **An idle TCP connection was evicted after 2 minutes.**
@@ -167,28 +172,29 @@ findings depend on:
 ## Driver: packet handling
 
 ### ZF-08
-**A held flow's later fragment in the same classify is lost.**
+**Fixed on `fix/idle-flow-eviction`.** **A held flow's later fragment in the same classify was lost.**
 
 - **Where:** the same loop as [ZF-01](#zf-01): [packet_callouts.rs:162](../driver/src/packet_callouts.rs#L162), [:197-200](../driver/src/packet_callouts.rs#L197).
 - **What happens:** one classify carries the first and a later fragment of an undecided flow, in either order. The first is copied and pended. The later one gets `action_permit`, but the ABSORB flag stays, so WFP swallows the whole list. The later fragment was never copied, so the datagram can never be reassembled.
-- **Expected:** every packet of an absorbed list is copied and injected.
-- **Failing test:** `test_packet_shapes.py` `NetBufferChainTests.test_fragments_of_a_held_flow_in_one_list`
+- **Fix:** the same change as [ZF-01](#zf-01): the list is absorbed, and a packet let through after the held one (the later fragment) is copied and injected (`inject_copy`). It needs the [ZF-09](#zf-09) guard, or the copy of a TCP later fragment would get a "checksum" written into its payload.
+- **Not covered, on purpose:** a packet let through *before* the first held one in the same classify is dropped with the list. That takes a later fragment ahead of its first fragment, or a verdict changing mid-list; neither is documented at the IP packet layers, and injecting them would need a second walk. Dropping fails closed.
+- **Regression tests:** `test_packet_shapes.py` `NetBufferChainTests.test_fragments_of_a_held_flow_in_one_list`; pinned: `NetBufferChainTests.test_later_fragment_ahead_of_a_held_first_one_is_dropped`
 
 ### ZF-09
-**The TCP checksum is recomputed over a lone first fragment.**
+**Fixed on `fix/idle-flow-eviction`.** **The TCP checksum was recomputed over a lone first fragment.**
 
 - **Where:** [packet_callouts.rs:338](../driver/src/packet_callouts.rs#L338) calls `recalc_header_checksums` (packet_util.rs) on the copy.
 - **What happens:** an IPv4 TCP first fragment's checksum covers the whole segment. Recomputed over the fragment alone, the reassembled segment fails its checksum, and the receiver drops it after the agent accepted the flow. UDP is spared, because smoltcp rejects the UDP length.
-- **Expected:** fragments are injected unchanged.
-- **Failing test:** `test_packet_shapes.py` `FragmentTests.test_tcp_first_fragment_keeps_its_checksum`
+- **Fix:** `recalc_header_checksums` ([packet_util.rs](../driver/src/packet_util.rs)) fills the IPv4 header checksum and then leaves the transport bytes of any fragment (MF set or offset not 0) alone. Inbound, a corrupt checksum on a non-fragment is still repaired: that is [ZF-22](#zf-22).
+- **Regression test:** `test_packet_shapes.py` `FragmentTests.test_tcp_first_fragment_keeps_its_checksum`
 
 ### ZF-10
-**The IPv6 Fragment header's reserved byte is read as its length.**
+**Fixed on `fix/idle-flow-eviction`.** **The IPv6 Fragment header's reserved byte was read as its length.**
 
 - **Where:** the extension-header walk in [packet_util.rs:444-470](../driver/src/packet_util.rs#L444), which takes every header's length from its second byte.
 - **What happens:** the Fragment header is always 8 bytes, and its second byte is reserved and ignored on reception (RFC 8200 4.5). A non-zero value makes the walk read the ports from the payload. The outbound packet then matches no connection and is absorbed and dropped.
-- **Expected:** the Fragment header's length is fixed at 8.
-- **Failing test:** `test_packet_shapes.py` `Ipv6ExtensionHeaderTests.test_fragment_header_reserved_byte_is_ignored`
+- **Fix:** the walk takes the Fragment header as 8 bytes (`IPV6_FRAGMENT_HEADER_LEN`). This also closed a fail-open variant: a reserved byte of 32 or more made the walk error, and the packet passed with no action.
+- **Regression test:** `test_packet_shapes.py` `Ipv6ExtensionHeaderTests.test_fragment_header_reserved_byte_is_ignored`
 
 ## Driver: events and logging
 

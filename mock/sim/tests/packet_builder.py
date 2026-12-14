@@ -263,6 +263,9 @@ def ip_header_len(packet: bytes) -> int:
     offset, kind = 40, packet[6]
     while kind in IPV6_EXT_KINDS and offset + 2 <= len(packet):
         nxt, size = packet[offset], packet[offset + 1]
+        if kind == FRAGMENT and offset + 4 <= len(packet) and int.from_bytes(packet[offset + 2:offset + 4], "big") >> 3:
+            # A later fragment: what follows the Fragment header is payload, not more headers.
+            return offset + 8
         offset += (size + 2) * 4 if kind == AH else 8 if kind == FRAGMENT else (size + 1) * 8
         kind = nxt
     return offset

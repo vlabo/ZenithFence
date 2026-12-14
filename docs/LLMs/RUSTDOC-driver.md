@@ -324,9 +324,9 @@ pub trait Connection {
     fn replace_verdict(&self, current: Verdict, new: Verdict) -> bool;
     fn get_bandwidth_usage(&self) -> &BandwidthUsage;
     /// The event that tells user space the connection ended, with its final counters.
-    fn end_info(&self, process_id: u64) -> Info;
+    fn end_info(&self, process_id: u64) -> Event;
     /// The event that reports the connection's counters (GetConnectionsUpdate).
-    fn update_info(&self) -> Info;
+    fn update_info(&self) -> Event;
     fn update_bandwidth_data(&self, bytes: u64, direction: Direction);
 }
 ```
@@ -508,6 +508,33 @@ bounds the end events it sends at once.
 const MAX_STALE_EVICTIONS: usize = 100;
 ```
 
+How long an ended connection stays cached, so its leftover packets still find its verdict.
+
+```rust
+const ENDED_RETENTION_MS: u64 = Duration::from_secs(60).as_millis() as u64;
+```
+
+How long a TCP connection may see no traffic before it is evicted as stale. A TCP connection
+ends with its socket (the endpoint closure and resource release callouts), so this is only a
+fallback for a close that was missed. It is the minimum RFC 5382 (REQ-5) sets for an
+established connection: Windows' default TCP keepalive time (2 hours) plus 4 minutes. An idle
+connection is still open, and evicting one costs its owner a new decision by user space on its
+next packet (see the packet layer).
+
+```rust
+const TCP_STALE_MS: u64 = Duration::from_secs((2 * 60 + 4) * 60).as_millis() as u64;
+```
+
+How long a UDP flow may see no traffic before it is evicted as stale. A UDP flow ends with its
+socket (the resource release callout ends every flow on the socket's port), so this is a
+fallback for a close that was missed, and the only end of a flow an unconnected socket that
+serves many remotes stops using while it stays open. It is the default RFC 4787 (REQ-5c)
+recommends. If an evicted flow sends again, the packet layer has user space decide it anew.
+
+```rust
+const UDP_STALE_MS: u64 = Duration::from_secs(5 * 60).as_millis() as u64;
+```
+
 ### Types
 
 #### `PortArray`
@@ -536,30 +563,36 @@ impl ConnectionCache {
     pub fn end_v4<R>(&self, key: Key, f: impl FnOnce(&ConnectionV4) -> R) -> Option<R>;
     /// Marks the connection matching `key` as ended and runs `f` on it.
     pub fn end_v6<R>(&self, key: Key, f: impl FnOnce(&ConnectionV6) -> R) -> Option<R>;
-    /// Marks every active connection on the port as ended and runs `f` on each.
-    pub fn end_all_on_port_v4<R>(
+    /// Marks every active connection on the port as ended and runs `f` on each, holding the
+    /// port's lock shared.
+    pub fn end_all_on_port_v4(
         &self,
         key: (IpProtocol, u16),
-        f: impl FnMut(&ConnectionV4) -> R,
-    ) -> Vec<R>;
-    /// Marks every active connection on the port as ended and runs `f` on each.
-    pub fn end_all_on_port_v6<R>(
+        f: impl FnMut(&ConnectionV4),
+    );
+    /// Marks every active connection on the port as ended and runs `f` on each, holding the
+    /// port's lock shared.
+    pub fn end_all_on_port_v6(
         &self,
         key: (IpProtocol, u16),
-        f: impl FnMut(&ConnectionV6) -> R,
-    ) -> Vec<R>;
+        f: impl FnMut(&ConnectionV6),
+    );
     /// Sets the verdict of the connection matching `key`, returning any redirect info.
     pub fn update_connection(&self, key: Key, verdict: Verdict) -> Option<RedirectInfo>;
-    pub fn clean_ended_connections<R>(
+    pub fn clean_ended_connections(
         &self,
-        on_stale_v4: impl FnMut(&ConnectionV4) -> R,
-        on_stale_v6: impl FnMut(&ConnectionV6) -> R,
-    ) -> Vec<R>;
-    /// Fails the connection matching `key` if it is still undecided, so a verdict that arrived in
-    /// the meantime is kept.
-    pub fn fail_if_undecided(&self, key: &Key);
+        on_stale_v4: impl FnMut(&ConnectionV4),
+        on_stale_v6: impl FnMut(&ConnectionV6),
+    );
+    /// Fails the connection matching `key` if it is inbound and still undecided, so a verdict that
+    /// arrived in the meantime is kept. An outbound connection is left undecided: see
+    /// `Device::resolve_unanswered`.
+    pub fn fail_if_undecided_inbound(&self, key: &Key);
     /// The verdict of the connection matching `key`, including redirect matches. Refreshes the
-    /// last-accessed time.
+    /// last-accessed time. A connection that has ended has no verdict here: the ALE layer only
+    /// classifies a flow that is open, so an ended connection's tuple seen there belongs to a new
+    /// socket reusing it, to be decided on its own. Late packets of the ended connection still
+    /// get its verdict at the packet layer (`with_connection_v4` / `_v6`).
     pub fn get_verdict(&self, key: &Key) -> Option<Verdict>;
     pub fn walk_over_connections_v4<F: FnMut(&ConnectionV4)>(&self, iter: F);
     pub fn walk_over_connections_v6<F: FnMut(&ConnectionV6)>(&self, iter: F);
@@ -648,13 +681,13 @@ fn end_connection<T: Connection, R>(
 ```
 
 ```rust
-fn end_all_on_port<T: Connection, R>(
+fn end_all_on_port<T: Connection>(
     tcp: &PortArray<T>,
     udp: &PortArray<T>,
     protocol: IpProtocol,
     local_port: u16,
-    mut f: impl FnMut(&T) -> R,
-) -> Vec<R>;
+    mut f: impl FnMut(&T),
+);
 ```
 
 ```rust
@@ -666,11 +699,11 @@ fn ports_walk<T: Connection, F: FnMut(&T)>(
 ```
 
 ```rust
-fn ports_clean_ended<T: Connection, R>(
+fn ports_clean_ended<T: Connection>(
     tcp: &PortArray<T>,
     udp: &PortArray<T>,
-    mut on_stale: impl FnMut(&T) -> R,
-) -> Vec<R>;
+    mut on_stale: impl FnMut(&T),
+);
 ```
 
 ---
@@ -683,11 +716,15 @@ The most events waiting for user space to read them. Past it, events are dropped
 events: the packet is blocked), so a stalled reader cannot make the queue grow without bound.
 
 ```rust
-const MAX_EVENTS: usize = 16384;
+const MAX_EVENTS: usize = 32_768;
 ```
 
-How long a packet waits for its verdict. User space answers in milliseconds; a packet still
-waiting after this is blocked, so a connect does not hang on an agent that stopped answering.
+How long a pended ALE-layer packet waits for its verdict. User space answers in milliseconds; a
+pended connection still waiting after this is released, so a connect does not hang on an agent
+that stopped answering: an outbound one goes on with its packets held at the packet layer, an
+inbound one is blocked (see `Device::resolve_unanswered`). Packet-layer copies have no timeout:
+nothing waits on them, so they are held until their verdict arrives (see
+`IdCache::pop_expired`).
 
 ```rust
 const PACKET_VERDICT_TIMEOUT_MS: u64 = 30_000;
@@ -740,7 +777,7 @@ impl FilterEngineCell {
 pub struct Device {
     pub filter_engine: FilterEngineCell,
     pub(crate) pending_event: PendingEvent,
-    pub(crate) event_queue: IOQueue<Info>,
+    pub(crate) event_queue: IOQueue<Event>,
     pub packet_cache: IdCache,
     pub connection_cache: ConnectionCache,
     pub injector: Injector,
@@ -779,16 +816,25 @@ impl Device {
         direction: Direction,
         ale_layer: bool,
     );
-    /// Blocks a captured packet that user space did not answer. A pended connection that is still
-    /// undecided is failed first, so the classify its reinjection triggers blocks it; one that got
-    /// a verdict in the meantime keeps it. PASSIVE_LEVEL only: a connection held by a filter is
-    /// released by a filter reset.
+    /// Releases a pended ALE packet that user space did not answer, by reinjecting it; the classify
+    /// the reinjection triggers decides it by the cached verdict. A connection that got a verdict
+    /// in the meantime keeps it. One still undecided:
+    ///  - Outbound stays undecided. The classify permits it at the ALE layer (see
+    ///    `ale_layer_auth_outbound`) and the packet layer holds its packets, the reinjected one
+    ///    included, until user space decides. The connect goes on instead of failing as blocked
+    ///    by the firewall: an agent that resumes in time (after a sleep) lets it through, and
+    ///    otherwise the app sees its connect time out and retries.
+    ///  - Inbound is failed, so the classify blocks it.
+    ///
+    /// PASSIVE_LEVEL only: a connection held by a filter is released by a filter reset.
     fn resolve_unanswered(&self, key: Key, packet: Packet);
-    /// Blocks the packets that have waited `PACKET_VERDICT_TIMEOUT_MS` for a verdict.
-    /// PASSIVE_LEVEL only.
+    /// Releases the pended ALE-layer packets that have waited `PACKET_VERDICT_TIMEOUT_MS` for a
+    /// verdict (`resolve_unanswered`). Packet-layer copies are left waiting. PASSIVE_LEVEL only.
     fn expire_unanswered_packets(&self);
     /// Cleanup is called just before drop.
-    fn write_buffer(&self, read_request: &mut ReadRequest, info: Info);
+    /// Serializes `event` into the read buffer, leaving out its first `sent` bytes (an earlier
+    /// read sent them). What does not fit is kept for the next read.
+    fn write_event(&self, read_request: &mut ReadRequest, event: Event, sent: usize);
     /// Called when handle. Read is called from user-space.
     pub fn read(&self, read_request: &mut ReadRequest);
     pub fn write(&self, write_request: &mut WriteRequest);
@@ -907,6 +953,8 @@ unsafe extern "system" fn driver_unload(object: *const DRIVER_OBJECT);
 ```
 
 Opening, cleaning up and closing a handle need no work from the driver; they only have to succeed.
+An agent that goes away leaves its pended ALE packets to the verdict timeout and its packet-layer
+copies queued until a verdict or the driver unloads; the cached verdicts stay.
 
 ```rust
 unsafe extern "system" fn driver_open_close(
@@ -938,6 +986,43 @@ unsafe extern "system" fn device_control(
     _device_object: &mut DEVICE_OBJECT,
     irp: &mut IRP,
 ) -> NTSTATUS;
+```
+
+---
+
+## `driver/src/event.rs`
+
+### Types
+
+#### `Event`
+
+An event waiting for user space to read it.
+Every kind but the log line is a plain fixed-size value, so the event queue can hold them
+without allocating. They are serialized when they are read, straight into the read buffer. A
+packet event does not carry the packet: its payload is copied from the packet cache then.
+
+```rust
+pub enum Event {
+    ConnectionV4(ConnectionInfoV4),
+    ConnectionV6(ConnectionInfoV6),
+    EndV4(ConnectionEndV4),
+    EndV6(ConnectionEndV6),
+    UpdateV4(ConnectionUpdateV4),
+    UpdateV6(ConnectionUpdateV6),
+    UpdateEnd(ConnectionUpdateEnd),
+    /// Log lines stay dynamic: they are rare and their length varies.
+    Log(Info),
+}
+```
+
+```rust
+impl Event {
+    /// The size of the serialized event.
+    pub fn serialized_size(&self) -> usize;
+    /// Serializes the event into `writer`. A packet event takes its payload from `packet_cache`;
+    /// if the packet is no longer there (it expired), the payload is sent as zeros.
+    pub fn write(&self, writer: &mut Writer, packet_cache: &IdCache);
+}
 ```
 
 ---
@@ -1027,8 +1112,8 @@ impl FilterResetQueue {
 pub const PACKET_MISSING_ID: u64 = u64::MAX;
 ```
 
-The most packets held for a verdict at once. Each one is a copy of up to an MTU-sized packet,
-so this bounds the memory a stalled user space can make the driver hold to a few megabytes.
+The most packets held for a verdict at once. This bounds the memory a stalled user space can
+make the driver hold to 3.75 MiB (the entry array, allocated at load) + packet payload.
 Callers check `is_full` before capturing a packet, so concurrent callouts can overshoot it by
 about one entry per processor.
 
@@ -1055,7 +1140,7 @@ pub struct Entry<T> {
 pub struct IdCache {
     values: Mutex<VecDeque<Entry<(Key, Packet)>>>,
     next_id: AtomicU64,
-    /// Packets taken out by `pop_expired`.
+    /// ALE-layer packets taken out by `pop_expired`.
     expired: AtomicUsize,
 }
 ```
@@ -1073,14 +1158,26 @@ impl IdCache {
         process_id: u64,
         direction: Direction,
         ale_layer: bool,
-    ) -> (u64, Option<Info>);
+    ) -> (u64, Option<Event>);
     pub fn pop_id(&self, id: u64) -> Option<(Key, Packet)>;
+    /// Runs `f` on the payload of the packet `id`, holding the cache shared. `f` gets an empty
+    /// payload when the packet is no longer cached, or there never was one.
+    pub fn with_payload<R>(&self, id: u64, f: impl FnOnce(&[u8]) -> R) -> R;
     pub fn get_entries_count(&self) -> usize;
     /// Ids of the packets currently waiting for a verdict, oldest first.
     pub fn pending_ids(&self) -> Vec<u64>;
-    /// Takes out every packet pushed at or before `cutoff_ms` (`get_monotonic_ms`).
+    /// Takes out every ALE-layer packet pushed before `cutoff_ms` (`get_monotonic_ms`). A cutoff of
+    /// 0, which a caller's saturating subtraction gives while the clock is younger than its window,
+    /// takes out nothing: no timestamp is below it, so a packet pushed at clock 0 is not old enough.
+    ///
+    /// Only ALE-layer packets expire. Each one is a pended or deferred classify that holds the
+    /// connecting thread, or the connection, until it is completed, so it must be released even
+    /// when user space never answers. A packet-layer packet is a copy whose original was already
+    /// absorbed: nothing waits on it, so it stays until its verdict arrives or the cache is drained
+    /// (`pop_all`), however long user space is suspended. `MAX_PENDING_PACKETS` bounds how many can
+    /// pile up.
     pub fn pop_expired(&self, cutoff_ms: u64) -> Vec<(Key, Packet)>;
-    /// The number of packets that expired without a verdict.
+    /// The number of ALE-layer packets that expired without a verdict.
     pub fn get_expired_count(&self) -> usize;
     pub fn pop_all(&self) -> VecDeque<Entry<(Key, Packet)>>;
 }
@@ -1109,8 +1206,11 @@ pub fn build_info_only(
     key: &Key,
     process_id: u64,
     direction: Direction,
-) -> Option<Info>;
+) -> Option<Event>;
 ```
+
+Builds the event that hands a captured packet to user space. It carries the payload length
+only: the payload is copied from the packet cache when the event is read.
 
 ```rust
 pub fn build_info(
@@ -1120,7 +1220,18 @@ pub fn build_info(
     direction: Direction,
     packet: &Packet,
     ale_layer: bool,
-) -> Option<Info>;
+) -> Option<Event>;
+```
+
+```rust
+fn connection_event(
+    key: &Key,
+    id: u64,
+    process_id: u64,
+    direction: Direction,
+    payload_layer: u8,
+    payload_len: u32,
+) -> Option<Event>;
 ```
 
 ---
@@ -1220,6 +1331,41 @@ trait IpVersion: Connection + Sized {
         key: &Key,
         f: impl FnOnce(&Self) -> R,
     ) -> Option<R>;
+    /// Caches an undecided outbound connection for `key`, with no process id.
+    fn add_undecided_outbound(cache: &ConnectionCache, key: &Key) -> Result<(), String>;
+}
+```
+
+#### `NbAction`
+
+What one net buffer of a classify needs. A classify has a single action (and a single absorb
+flag) for everything it carries, so these are combined over the whole chain in
+`ip_packet_layer`, never written to the classify one by one.
+
+```rust
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NbAction {
+    /// The original may go out as it is.
+    Permit,
+    /// The original must not go out, and needs nothing else.
+    Block,
+    /// The original must not go out and is taken care of: a copy is held for user space or was
+    /// injected redirected, or it is dropped on purpose.
+    Absorb,
+}
+```
+
+#### `InjectCtx`
+
+What injecting a copy of one of the classify's packets needs; the same for all of them.
+
+```rust
+struct InjectCtx {
+    direction: Direction,
+    ipv6: bool,
+    interface_index: u32,
+    sub_interface_index: u32,
+    compartment_id: i32,
 }
 ```
 
@@ -1257,6 +1403,41 @@ fn ip_packet_layer<T: IpVersion>(
     sub_interface_index: u32,
     compartment_id: i32,
 );
+```
+
+Inbound, a net buffer starts at the transport header: moves it back to the IP header for as
+long as `nb` lives (it auto advances when dropped). Outbound it already starts there.
+The IP header is not a fixed size: IPv4 may carry options and IPv6 may carry a chain of
+extension headers, both of which sit between the start of the IP header and the transport
+header. WFP reports the real distance in the ip header size metadata field, so retreating by
+the fixed header length would land inside the header and every subsequent parse would read
+shifted garbage. Fall back to the fixed length only if the field is absent, and ignore values
+smaller than it as malformed.
+
+```rust
+fn retreat_to_ip_header<T: IpVersion>(
+    nb: &mut NetBuffer,
+    direction: Direction,
+    ip_header_size: Option<u32>,
+) -> Result<(), String>;
+```
+
+Decides one packet of a classify, and does what a held or redirected packet needs (copy and
+queue for user space, or copy, redirect and inject). Never touches the classify's action.
+
+```rust
+fn net_buffer_action<T: IpVersion>(
+    device: &Device,
+    nb: &NetBuffer,
+    ctx: &InjectCtx,
+) -> NbAction;
+```
+
+Copies a packet that is let through but goes out of the stack with an absorbed classify, and
+injects the copy as permitted. Its decision is made; user space is not asked.
+
+```rust
+fn inject_copy(device: &Device, nb: &NetBuffer, ctx: &InjectCtx);
 ```
 
 ```rust
@@ -1301,19 +1482,22 @@ const IPPROTO_FRAGMENT: u8 = 44;
 const IPPROTO_DSTOPT: u8 = 60;
 ```
 
-Bounds the extension-header walk. This is the chain depth (headers stacked in
-one packet), not the number of header types; a real-world packet almost never
-stacks more than 2-3.
+Bounds the extension-header walk by bytes, not by header count: RFC 8200 bounds
+neither the number of headers nor (below 2 KiB) their size, and tcpip.sys accepts
+long chains. Any chain that fits in this many bytes is walked to its end, so the
+packet is keyed by its real transport header. A longer chain, or one cut short by
+the end of the packet, is an error; it is never keyed by an extension header's
+number as if that were the transport protocol.
 
 ```rust
-const MAX_IPV6_EXT_HEADERS: usize = 4;
+const MAX_IPV6_EXT_CHAIN_LEN: usize = 1024;
 ```
 
-Upper bound on a single extension header's length; anything larger is treated
-as malformed.
+The Fragment header has no length field: it is always 8 bytes, and its second
+byte is reserved and ignored on reception (RFC 8200 4.5).
 
 ```rust
-const MAX_IPV6_EXT_HEADER_LEN: usize = 256;
+const IPV6_FRAGMENT_HEADER_LEN: usize = 8;
 ```
 
 ### Types
@@ -1392,6 +1576,14 @@ pub fn redirect_inbound_packet(
 pub fn recalc_header_checksums(packet: &mut [u8], ipv6: bool);
 ```
 
+Whether the packet's local address (its source outbound, its destination inbound)
+is a loopback address. Reads only the fixed IP header, so it works for a packet
+that has no key (a later fragment). `nb` must start at the IP header.
+
+```rust
+pub fn is_local_loopback(nb: &NetBuffer, ipv6: bool, direction: Direction) -> bool;
+```
+
 ```rust
 fn print_packet(packet: &[u8]);
 ```
@@ -1429,6 +1621,10 @@ pub fn get_key_from_nb_v4(
 ) -> Result<Option<Key>, String>;
 ```
 
+```rust
+fn is_ipv6_ext_header(next_header: u8) -> bool;
+```
+
 This function extracts a key from a given IPv6 net buffer.
 The key contains the protocol, local and remote addresses and ports.
 IPv6 packets may carry a chain of extension headers (Hop-by-Hop, Routing,
@@ -1459,25 +1655,24 @@ pub fn get_key_from_nb_v6(
 
 #### `PendingEvent`
 
-The part of an event that did not fit in the last read: the serialized event and how much of it
-was already sent. The next read sends the rest first, so user space receives every event whole
-and in order.
+The event that did not fit in the last read, and how many of its serialized bytes were already
+sent. The next read sends the rest first, so user space receives every event whole and in
+order. The event is kept as it is, not serialized: the rest is serialized again from it.
 That holds for one reader at a time. Concurrent reads are memory safe (each method is a single
 critical section) but two threads reading one byte stream each get pieces of it, as with any
 stream.
 
 ```rust
-pub struct PendingEvent(Mutex<Option<(Vec<u8>, usize)>>);
+pub struct PendingEvent(Mutex<Option<(Event, usize)>>);
 ```
 
 ```rust
 impl PendingEvent {
     pub const fn new() -> Self;
-    /// Writes as much of the pending event as fits into `read_request`, and forgets it once all of
-    /// it is sent. Returns whether there was a pending event.
-    pub fn send(&self, read_request: &mut ReadRequest) -> bool;
-    /// Keeps the event `bytes`, of which the first `sent` were already sent, for the next read.
-    pub fn stash(&self, bytes: Vec<u8>, sent: usize);
+    /// Takes the pending event, with the number of its bytes already sent.
+    pub fn take(&self) -> Option<(Event, usize)>;
+    /// Keeps `event`, of which the first `sent` bytes were already sent, for the next read.
+    pub fn stash(&self, event: Event, sent: usize);
 }
 ```
 

@@ -9,7 +9,7 @@ use crate::connection::{Connection, ConnectionV4, ConnectionV6, Direction, Key, 
 use crate::connection_cache::ConnectionCache;
 use crate::device::{Device, Packet};
 use crate::packet_util::{
-    get_key_from_nb_v4, get_key_from_nb_v6, recalc_header_checksums, Redirect,
+    get_key_from_nb_v4, get_key_from_nb_v6, is_local_loopback, recalc_header_checksums, Redirect,
 };
 use crate::{err, warn};
 
@@ -17,8 +17,11 @@ trait IpVersion: Connection + Sized {
     const HEADER_LEN: u32;
     const IS_IPV6: bool;
     fn get_key_from_nb(nb: &NetBuffer, direction: Direction) -> Result<Option<Key>, String>;
-    fn with_connection<R>(cache: &ConnectionCache, key: &Key, f: impl FnOnce(&Self) -> R)
-        -> Option<R>;
+    fn with_connection<R>(
+        cache: &ConnectionCache,
+        key: &Key,
+        f: impl FnOnce(&Self) -> R,
+    ) -> Option<R>;
     /// Caches an undecided outbound connection for `key`, with no process id.
     fn add_undecided_outbound(cache: &ConnectionCache, key: &Key) -> Result<(), String>;
 }
@@ -133,6 +136,29 @@ pub fn ip_packet_layer_inbound_v6(data: CalloutData) {
     );
 }
 
+/// What one net buffer of a classify needs. A classify has a single action (and a single absorb
+/// flag) for everything it carries, so these are combined over the whole chain in
+/// `ip_packet_layer`, never written to the classify one by one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NbAction {
+    /// The original may go out as it is.
+    Permit,
+    /// The original must not go out, and needs nothing else.
+    Block,
+    /// The original must not go out and is taken care of: a copy is held for user space or was
+    /// injected redirected, or it is dropped on purpose.
+    Absorb,
+}
+
+/// What injecting a copy of one of the classify's packets needs; the same for all of them.
+struct InjectCtx {
+    direction: Direction,
+    ipv6: bool,
+    interface_index: u32,
+    sub_interface_index: u32,
+    compartment_id: i32,
+}
+
 // ip_packet_layer generic function handling all packet callouts
 fn ip_packet_layer<T: IpVersion>(
     mut data: CalloutData,
@@ -166,183 +192,246 @@ fn ip_packet_layer<T: IpVersion>(
         return;
     }
 
-    // Walk over all net buffer lists, and every net buffer within each list. A list can carry
-    // a chain of net buffers, each an independent packet with its own data offset and length,
-    // so all packet work below is done per net buffer. Handling only the head of the chain
-    // would account for bytes that are never inspected and inject a truncated packet.
-    //
-    // A classify has one action, but the loop can set it per net buffer, so the last one wins.
-    // That is fine because everything in one classify belongs to one flow: the net buffers share
-    // a connection, and with it a verdict and an action.
+    let ctx = InjectCtx {
+        direction,
+        ipv6: T::IS_IPV6,
+        interface_index,
+        sub_interface_index,
+        compartment_id,
+    };
+    let ip_header_size = data.get_ip_header_size();
+
+    // A classify carries a list of net buffers (outbound, one send can be several packets), each
+    // an independent packet with its own data offset and length, so all packet work is done per
+    // net buffer. The packets usually share a flow and a verdict, but need not: a later fragment
+    // has no key and is always let through, and a verdict can change between two packets. The
+    // classify has one action, so each packet is decided on its own (`NbAction`) and the action
+    // is set once, after the walk, the strictest one winning:
+    // - any Absorb: block and absorb. A packet let through after that is copied and injected
+    //   (a held first fragment followed by its later fragments).
+    // - otherwise any Block: block. The other packets go with it (a blocked first fragment's
+    //   later fragments are useless anyway).
+    // - otherwise: permit.
+    // A packet let through *before* the first Absorb is dropped with the list. That takes a later
+    // fragment ahead of its first fragment, or a verdict changing mid-list; neither is documented
+    // for this layer, and dropping fails closed (TCP retransmits).
+    let mut seen_permit = false;
+    let mut seen_block = false;
+    let mut absorbing = false;
+
     for nbl in NetBufferListIter::new(data.get_layer_data() as _) {
         for mut nb in nbl.iter_net_buffers() {
-            // Special condition for inbound packets.
-            if let Direction::Inbound = direction {
-                // The first index to the packet is set to the transport header. Retreat to the IP header.
-                // The net buffer will auto advance after it loses scope.
-                //
-                // The IP header is not a fixed size: IPv4 may carry options and IPv6 may carry a chain
-                // of extension headers, both of which sit between the start of the IP header and the
-                // transport header. WFP reports the real distance in the ip header size metadata field,
-                // so retreating by the fixed header length would land inside the header and every
-                // subsequent parse would read shifted garbage. Fall back to the fixed length only if
-                // the field is absent, and ignore values smaller than it as malformed.
-                let retreat_len = match data.get_ip_header_size() {
-                    Some(size) if size >= T::HEADER_LEN => size,
-                    _ => T::HEADER_LEN,
-                };
+            let action = match retreat_to_ip_header::<T>(&mut nb, direction, ip_header_size) {
+                Ok(()) => net_buffer_action::<T>(device, &nb, &ctx),
                 // A failed retreat leaves the offset at the transport header, so parsing on would
-                // read a shifted packet and derive a key for the wrong connection.
-                if let Err(err) = nb.retreat(retreat_len, true) {
-                    err!("failed to retreat net buffer: {}", err);
-                    data.block_and_absorb();
-                    return;
-                }
-            }
-
-            // Get key from packet.
-            let key = match T::get_key_from_nb(&nb, direction) {
-                Ok(Some(key)) => key,
-                // A fragment other than the first has no transport header to classify by. The
-                // first fragment carries the decision: without it the datagram is never
-                // reassembled, and inbound ALE sees the reassembled packet.
-                Ok(None) => {
-                    data.action_permit();
-                    continue;
-                }
+                // read a shifted packet and derive a key for the wrong connection. Drop it.
                 Err(err) => {
-                    warn!("failed to get key from net buffer: {}", err);
-                    return;
+                    err!("failed to retreat net buffer: {}", err);
+                    NbAction::Absorb
                 }
             };
 
-            let mut is_tmp_verdict = false;
-            let mut process_id = 0;
+            match action {
+                NbAction::Permit if absorbing => inject_copy(device, &nb, &ctx),
+                NbAction::Permit => seen_permit = true,
+                NbAction::Block => seen_block = true,
+                NbAction::Absorb => absorbing = true,
+            }
+            // `nb` drops here: an inbound retreat is undone.
+        }
+    }
 
-            let packet_size = nb.get_data_length() as u64;
+    if absorbing {
+        data.block_and_absorb();
+    } else if seen_block {
+        data.action_block();
+    } else if seen_permit {
+        data.action_permit();
+    }
+}
 
-            if matches!(
-                key.protocol,
-                smoltcp::wire::IpProtocol::Tcp | smoltcp::wire::IpProtocol::Udp
-            ) {
-                // TCP and UDP connections are created by the ALE layer, except for an outbound
-                // flow the cache has forgotten (below).
+/// Inbound, a net buffer starts at the transport header: moves it back to the IP header for as
+/// long as `nb` lives (it auto advances when dropped). Outbound it already starts there.
+///
+/// The IP header is not a fixed size: IPv4 may carry options and IPv6 may carry a chain of
+/// extension headers, both of which sit between the start of the IP header and the transport
+/// header. WFP reports the real distance in the ip header size metadata field, so retreating by
+/// the fixed header length would land inside the header and every subsequent parse would read
+/// shifted garbage. Fall back to the fixed length only if the field is absent, and ignore values
+/// smaller than it as malformed.
+fn retreat_to_ip_header<T: IpVersion>(
+    nb: &mut NetBuffer,
+    direction: Direction,
+    ip_header_size: Option<u32>,
+) -> Result<(), String> {
+    if let Direction::Inbound = direction {
+        let retreat_len = match ip_header_size {
+            Some(size) if size >= T::HEADER_LEN => size,
+            _ => T::HEADER_LEN,
+        };
+        nb.retreat(retreat_len, true)?;
+    }
+    Ok(())
+}
 
-                // Check if there is already connection object. Everything needed from it is
-                // taken while its port is locked.
-                let found = T::with_connection(&device.connection_cache, &key, |conn| {
-                    conn.update_bandwidth_data(packet_size, direction);
-                    (conn.get_verdict(), conn.get_process_id(), conn.redirect_info())
-                });
-                if let Some((verdict, conn_process_id, redirect_info)) = found {
-                    // Connection object found.
-                    process_id = conn_process_id;
+/// Decides one packet of a classify, and does what a held or redirected packet needs (copy and
+/// queue for user space, or copy, redirect and inject). Never touches the classify's action.
+fn net_buffer_action<T: IpVersion>(device: &Device, nb: &NetBuffer, ctx: &InjectCtx) -> NbAction {
+    let direction = ctx.direction;
 
-                    // Check if there is action for this connection.
-                    match verdict {
-                        Verdict::Undecided | Verdict::Accept | Verdict::Block | Verdict::Drop => {
-                            // Temporary verdicts have special paths.
-                            is_tmp_verdict = true
-                        }
-                        Verdict::PermanentAccept => data.action_permit(),
-                        Verdict::PermanentBlock => data.action_block(),
-                        Verdict::Undeterminable | Verdict::PermanentDrop | Verdict::Failed => {
-                            data.block_and_absorb()
-                        }
-                        Verdict::RedirectNameServer | Verdict::RedirectTunnel => {
-                            if let Some(redirect_info) = redirect_info {
-                                match clone_packet(
-                                    device,
-                                    &nb,
-                                    direction,
-                                    T::IS_IPV6,
-                                    key.is_loopback(),
-                                    interface_index,
-                                    sub_interface_index,
-                                    compartment_id,
-                                ) {
-                                    Ok(mut packet) => {
-                                        let _ = packet.redirect(redirect_info);
-                                        if let Err(err) = device.inject_permitted_packet(packet) {
-                                            err!("failed to inject packet: {}", err);
-                                        }
-                                    }
-                                    Err(err) => err!("failed to clone packet: {}", err),
+    // Get key from packet.
+    let key = match T::get_key_from_nb(nb, direction) {
+        Ok(Some(key)) => key,
+        // A fragment other than the first has no transport header to classify by. The first
+        // fragment carries the decision: without it the datagram is never reassembled, and
+        // inbound ALE sees the reassembled packet.
+        Ok(None) => return NbAction::Permit,
+        // A packet that cannot be keyed cannot be matched to its flow, so it is not let through:
+        // with no action set WFP would fall through to the next filter, normally a permit, and a
+        // blocked flow's packet would pass. This covers a truncated or malformed header, an IPv6
+        // extension-header chain too long to walk, and an IPv6 first fragment that ends inside
+        // the chain (RFC 8200 4.5 says to discard it). Block, not absorb: nothing is copied or
+        // held, so there is nothing to answer or reinject.
+        Err(err) => {
+            warn!("failed to get key from net buffer: {}", err);
+            return NbAction::Block;
+        }
+    };
+
+    let mut process_id = 0;
+    let packet_size = nb.get_data_length() as u64;
+
+    if matches!(
+        key.protocol,
+        smoltcp::wire::IpProtocol::Tcp | smoltcp::wire::IpProtocol::Udp
+    ) {
+        // TCP and UDP connections are created by the ALE layer, except for an outbound
+        // flow the cache has forgotten (below).
+
+        // Check if there is already connection object. Everything needed from it is
+        // taken while its port is locked.
+        let found = T::with_connection(&device.connection_cache, &key, |conn| {
+            conn.update_bandwidth_data(packet_size, direction);
+            (
+                conn.get_verdict(),
+                conn.get_process_id(),
+                conn.redirect_info(),
+            )
+        });
+        if let Some((verdict, conn_process_id, redirect_info)) = found {
+            // Connection object found.
+            process_id = conn_process_id;
+
+            match verdict {
+                // Temporary verdicts are held below.
+                Verdict::Undecided | Verdict::Accept | Verdict::Block | Verdict::Drop => {}
+                Verdict::PermanentAccept => return NbAction::Permit,
+                Verdict::PermanentBlock => return NbAction::Block,
+                Verdict::Undeterminable | Verdict::PermanentDrop | Verdict::Failed => {
+                    return NbAction::Absorb
+                }
+                Verdict::RedirectNameServer | Verdict::RedirectTunnel => {
+                    if let Some(redirect_info) = redirect_info {
+                        match clone_packet(
+                            device,
+                            nb,
+                            direction,
+                            ctx.ipv6,
+                            key.is_loopback(),
+                            ctx.interface_index,
+                            ctx.sub_interface_index,
+                            ctx.compartment_id,
+                        ) {
+                            Ok(mut packet) => {
+                                let _ = packet.redirect(redirect_info);
+                                if let Err(err) = device.inject_permitted_packet(packet) {
+                                    err!("failed to inject packet: {}", err);
                                 }
                             }
-
-                            // This will block the original packet. Even if injection failed.
-                            data.block_and_absorb();
-                            continue;
+                            Err(err) => err!("failed to clone packet: {}", err),
                         }
                     }
-                } else if matches!(direction, Direction::Inbound) {
-                    // An inbound packet without a connection continues to the ALE layer, which
-                    // creates the connection.
-                    //
-                    // TODO(stale-flows): the ALE layer only sees the first packet of a flow
-                    // Windows does not know yet. The inbound packets of an established flow the
-                    // cache has forgotten (evicted as stale, or cleared) pass it unexamined, until
-                    // the flow's next outbound packet has user space decide it again (below).
-                    // Deciding them here needs the owner, which this layer does not know.
-                    data.action_permit();
-                    return;
-                } else {
-                    // An outbound packet without a connection belongs to a flow the cache no
-                    // longer holds: one evicted as stale (see `clean_ended_connections`) or
-                    // cleared, whose socket is still open. While Windows keeps its own state for
-                    // the flow (a TCP connection or a connected UDP socket: as long as the socket
-                    // is open) it does not classify the flow at the ALE layer again, so this is
-                    // the only place it can be decided. Cache it undecided and send the packet to
-                    // user space like any other undecided one; dropping it here would cut the
-                    // flow off for good. The process id is unknown at this layer, so user space
-                    // resolves the owner from the tuple.
-                    //
-                    // The leftover packets of a closed connection land here too, once its cache
-                    // entry is gone; user space decides those as well.
-                    if let Err(err) = T::add_undecided_outbound(&device.connection_cache, &key) {
-                        err!("failed to add connection {}: {}", key, err);
-                        data.block_and_absorb();
-                        return;
-                    }
-                    is_tmp_verdict = true;
+
+                    // This will block the original packet. Even if injection failed.
+                    return NbAction::Absorb;
                 }
-            } else {
-                // Every other protocol treat as a tmp verdict.
-                is_tmp_verdict = true;
             }
-
-            // Clone packet and send to user space if it's a temporary verdict.
-            if is_tmp_verdict {
-                // The decision for the packet is not jet made. If clone fails, it should not allow the packet.
-                data.block_and_absorb();
-
-                // User space is not keeping up: keep it blocked, without copying it.
-                if device.is_backlogged() {
-                    continue;
-                }
-
-                let packet = match clone_packet(
-                    device,
-                    &nb,
-                    direction,
-                    T::IS_IPV6,
-                    key.is_loopback(),
-                    interface_index,
-                    sub_interface_index,
-                    compartment_id,
-                ) {
-                    Ok(p) => p,
-                    Err(err) => {
-                        err!("failed to clone packet: {}", err);
-                        return;
-                    }
-                };
-
-                // Send to Userspace
-                device.queue_packet(key, packet, process_id, direction, false);
+        } else if matches!(direction, Direction::Inbound) {
+            // An inbound packet without a connection continues to the ALE layer, which
+            // creates the connection.
+            //
+            // TODO(stale-flows): the ALE layer only sees the first packet of a flow
+            // Windows does not know yet. The inbound packets of an established flow the
+            // cache has forgotten (evicted as stale, or cleared) pass it unexamined, until
+            // the flow's next outbound packet has user space decide it again (below).
+            // Deciding them here needs the owner, which this layer does not know.
+            return NbAction::Permit;
+        } else {
+            // An outbound packet without a connection belongs to a flow the cache no
+            // longer holds: one evicted as stale (see `clean_ended_connections`) or
+            // cleared, whose socket is still open. While Windows keeps its own state for
+            // the flow (a TCP connection or a connected UDP socket: as long as the socket
+            // is open) it does not classify the flow at the ALE layer again, so this is
+            // the only place it can be decided. Cache it undecided and send the packet to
+            // user space like any other undecided one; dropping it here would cut the
+            // flow off for good. The process id is unknown at this layer, so user space
+            // resolves the owner from the tuple.
+            //
+            // The leftover packets of a closed connection land here too, once its cache
+            // entry is gone; user space decides those as well.
+            if let Err(err) = T::add_undecided_outbound(&device.connection_cache, &key) {
+                err!("failed to add connection {}: {}", key, err);
+                return NbAction::Absorb;
             }
         }
+    }
+
+    // Undecided (every protocol other than TCP / UDP, or a temporary verdict): hold a copy for
+    // user space. The decision is not made yet; if anything fails, the packet is not let through.
+
+    // User space is not keeping up: keep it blocked, without copying it.
+    if device.is_backlogged() {
+        return NbAction::Absorb;
+    }
+
+    match clone_packet(
+        device,
+        nb,
+        direction,
+        ctx.ipv6,
+        key.is_loopback(),
+        ctx.interface_index,
+        ctx.sub_interface_index,
+        ctx.compartment_id,
+    ) {
+        // Send to Userspace
+        Ok(packet) => device.queue_packet(key, packet, process_id, direction, false),
+        Err(err) => err!("failed to clone packet: {}", err),
+    }
+    NbAction::Absorb
+}
+
+/// Copies a packet that is let through but goes out of the stack with an absorbed classify, and
+/// injects the copy as permitted. Its decision is made; user space is not asked.
+fn inject_copy(device: &Device, nb: &NetBuffer, ctx: &InjectCtx) {
+    // A later fragment has no key; take loopback from its IP header.
+    let loopback = is_local_loopback(nb, ctx.ipv6, ctx.direction);
+    match clone_packet(
+        device,
+        nb,
+        ctx.direction,
+        ctx.ipv6,
+        loopback,
+        ctx.interface_index,
+        ctx.sub_interface_index,
+        ctx.compartment_id,
+    ) {
+        Ok(packet) => {
+            if let Err(err) = device.inject_permitted_packet(packet) {
+                err!("failed to inject packet: {}", err);
+            }
+        }
+        Err(err) => err!("failed to clone packet: {}", err),
     }
 }
 
