@@ -43,7 +43,7 @@ test-protocol:
 
 [working-directory: './kext_interface']
 test-kext-interface:
-	go test -run 'TestRustInfoFile|TestInfoDiffFile'
+	go test -run 'TestRustInfoFile|TestInfoDiffFile|TestOpenPipe|TestFramedConn'
 
 [working-directory: './kext_interface']
 kext-interface-gen:

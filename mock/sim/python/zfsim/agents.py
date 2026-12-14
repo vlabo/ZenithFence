@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence, Union
 
 from ._native import Event, EventStream, verdict_command
 
@@ -38,17 +38,28 @@ def _connect(endpoint: str, timeout: float) -> Any:
             time.sleep(0.02)
 
 
+Reply = Union[int, bytes, Sequence[bytes], None]
+"""What a `PipeAgent` policy returns for an event: a verdict (sent for the
+event's packet id), raw command bytes written as one command message, a list
+of those, or None for no reply."""
+
+
 class PipeAgent:
     """Connects to `endpoint` (as returned by `Sim.serve()`) and answers every
     event with `policy(event)` on a background thread; a returned verdict is
-    sent back for `"connection"` events. Events it saw are in `events`. Ends
-    when the sim closes the endpoint or on `stop()`; `join()` re-raises a
-    `policy` exception."""
+    sent back for `"connection"` events, returned bytes go out verbatim as one
+    command message each (a misbehaving agent). Events it saw are in `events`.
+    Ends when the sim closes the endpoint or on `stop()`; `join()` re-raises a
+    `policy` exception.
+
+    The policy is the only place to write from: on Windows the agent's handle
+    is synchronous, so a write from another thread would wait behind the
+    blocked read."""
 
     def __init__(
         self,
         endpoint: str,
-        policy: Callable[[Event], int | None] = lambda event: None,
+        policy: Callable[[Event], Reply] = lambda event: None,
         timeout: float = 5.0,
     ) -> None:
         self.events: list[Event] = []
@@ -83,9 +94,14 @@ class PipeAgent:
                     break
                 for event in stream.feed(data):
                     self.events.append(event)
-                    verdict = self._policy(event)
-                    if verdict is not None and event.id is not None:
-                        self._write(verdict_command(event.id, int(verdict)))
+                    reply = self._policy(event)
+                    if isinstance(reply, (bytes, bytearray)):
+                        self._write(bytes(reply))
+                    elif isinstance(reply, (list, tuple)):
+                        for command in reply:
+                            self._write(bytes(command))
+                    elif reply is not None and event.id is not None:
+                        self._write(verdict_command(event.id, int(reply)))
         except Exception as err:
             self._error = err
         finally:

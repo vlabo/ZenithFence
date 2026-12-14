@@ -287,6 +287,9 @@ where
     F: FnOnce(CalloutData),
 {
     let mut classify_out = ClassifyOut::new();
+    // ---- Resource accounting ----: the callout must hand the NBL back with
+    // its data offset where it found it (every retreat undone).
+    let data_offset = nbl.data_offset;
     {
         let data = CalloutData::mock(
             layer,
@@ -297,7 +300,24 @@ where
             ip_header_size,
             transport_header_size,
         );
+        // ---- Resource accounting ----: the callout runs as driver code.
+        let _ctx = wdk::accounting::enter(wdk::accounting::context_for_layer(layer));
         callout(data);
+    }
+    // ---- Resource accounting ----: an offset past the end of the bytes (a
+    // packet shorter than its IP header, which never reaches a real callout)
+    // cannot be restored by the mock's clamped advance; not checked.
+    if data_offset <= nbl.data.len() && nbl.data_offset != data_offset {
+        wdk::accounting::error(
+            wdk::accounting::ERR_UNBALANCED_RETREAT,
+            "net_buffer",
+            0,
+            None,
+            format!(
+                "{:?} callout returned with the data offset at {} (was {})",
+                layer, nbl.data_offset, data_offset
+            ),
+        );
     }
     // `nbl` is owned here and only dropped at end of scope; the callout has
     // returned, so reading `classify_out` is sound.

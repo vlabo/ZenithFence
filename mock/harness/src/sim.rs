@@ -50,6 +50,8 @@ impl Simulation {
     /// from any thread.
     pub fn shutdown(&self) {
         if let Some(device) = driver::entry::get_device() {
+            // ---- Resource accounting ----: the teardown runs as driver code.
+            let _ctx = wdk::accounting::enter(wdk::accounting::CTX_HARNESS_SHUTDOWN);
             device.shutdown();
         }
     }

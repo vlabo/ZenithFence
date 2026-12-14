@@ -31,6 +31,7 @@ from ._native import (
     Sim,
     verdict_command,
 )
+from ._native import last_unload_problems, last_unload_report, set_leak_report  # ---- Resource accounting ----
 from .traffic import wait_verdict
 from .verdict import Verdict
 
@@ -46,6 +47,9 @@ __all__ = [
     "Injected",
     "Sim",
     "Verdict",
+    "last_unload_problems",
+    "last_unload_report",
+    "set_leak_report",
     "verdict_command",
     "wait_event",
     "wait_for",

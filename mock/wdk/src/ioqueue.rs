@@ -85,7 +85,19 @@ const BLOCKING_POLL: Duration = Duration::from_millis(50);
 impl<T> IOQueue<T> {
     /// A queue that holds up to `max_len` entries, in the mode chosen by
     /// [`set_default_blocking`] (see type docs).
+    #[track_caller]
     pub fn new(max_len: usize) -> Result<Self, String> {
+        // ---- Fault injection ----
+        if let Some(status) = crate::fault::check(crate::fault::Op::IoQueueNew) {
+            return Err(format!("failed to allocate the queue: {}", crate::fault::status_name(status)));
+        }
+        // ---- end fault injection ----
+        // ---- Resource accounting ----
+        crate::accounting::acquire_n(
+            crate::accounting::IO_QUEUE,
+            1,
+            Some(core::panic::Location::caller()),
+        );
         Ok(Self {
             inner: Mutex::new(Inner {
                 queue: VecDeque::new(),
@@ -98,6 +110,7 @@ impl<T> IOQueue<T> {
         })
     }
 
+    #[track_caller]
     pub fn push(&self, entry: T) -> Result<(), Status> {
         // Recover from poison: a worker panicking while holding the lock leaves
         // the `VecDeque` structurally valid, and wedging the whole queue would
@@ -106,11 +119,27 @@ impl<T> IOQueue<T> {
         if !inner.live {
             return Err(Status::Uninitialized);
         }
+        // ---- Fault injection ---- (refused as if full, and counted as dropped like it)
+        if crate::fault::check(crate::fault::Op::IoQueuePush).is_some() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return Err(Status::Full);
+        }
+        // ---- end fault injection ----
         if inner.queue.len() >= self.max_len {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return Err(Status::Full);
         }
-        inner.queue.push_back(entry);
+        {
+            // ---- Resource accounting ----: the deque's storage stands in for
+            // the real queue's preallocated entries, not for driver allocations.
+            let _host = crate::accounting::suspend();
+            inner.queue.push_back(entry);
+        }
+        crate::accounting::acquire_n(
+            crate::accounting::EVENT_QUEUE_ENTRY,
+            1,
+            Some(core::panic::Location::caller()),
+        );
         drop(inner);
         self.cond.notify_one();
         Ok(())
@@ -120,16 +149,16 @@ impl<T> IOQueue<T> {
     /// with a zero timeout).
     pub fn pop(&self) -> Result<T, Status> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.queue.pop_front().ok_or(Status::Timeout)
+        popped(inner.queue.pop_front()).ok_or(Status::Timeout)
     }
 
     pub fn wait_and_pop(&self) -> Result<T, Status> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if !self.blocking {
-            return inner.queue.pop_front().ok_or(Status::Timeout);
+            return popped(inner.queue.pop_front()).ok_or(Status::Timeout);
         }
         loop {
-            if let Some(value) = inner.queue.pop_front() {
+            if let Some(value) = popped(inner.queue.pop_front()) {
                 return Ok(value);
             }
             if !inner.live {
@@ -166,8 +195,37 @@ impl<T> IOQueue<T> {
         {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             inner.live = false;
+            // ---- Resource accounting ----
+            crate::accounting::release_n(
+                crate::accounting::EVENT_QUEUE_ENTRY,
+                inner.queue.len() as u64,
+                None,
+            );
             inner.queue.clear();
         }
         self.cond.notify_all();
     }
 }
+
+// ---- Resource accounting ----
+/// Records an entry leaving the queue.
+fn popped<T>(entry: Option<T>) -> Option<T> {
+    if entry.is_some() {
+        crate::accounting::release_n(crate::accounting::EVENT_QUEUE_ENTRY, 1, None);
+    }
+    entry
+}
+
+/// Like the real drop: runs the queue down (freeing what is left) and frees it.
+impl<T> Drop for IOQueue<T> {
+    fn drop(&mut self) {
+        let inner = self.inner.get_mut().unwrap_or_else(|p| p.into_inner());
+        crate::accounting::release_n(
+            crate::accounting::EVENT_QUEUE_ENTRY,
+            inner.queue.len() as u64,
+            None,
+        );
+        crate::accounting::release_n(crate::accounting::IO_QUEUE, 1, None);
+    }
+}
+// ---- end resource accounting ----

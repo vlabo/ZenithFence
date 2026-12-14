@@ -88,6 +88,8 @@ const INVALID_HANDLE_VALUE: isize = -1;
 const ERROR_IO_PENDING: Dword = 997;
 // A client connected between CreateNamedPipe and ConnectNamedPipe; not an error.
 const ERROR_PIPE_CONNECTED: Dword = 535;
+// A message-mode read got only part of a message: the rest is still in the pipe.
+const ERROR_MORE_DATA: i32 = 234;
 
 pub struct PipeServer {
     handle: Handle,
@@ -161,8 +163,28 @@ impl PipeServer {
     }
 
     /// Read one command message (agent → command channel). Returns the byte
-    /// count, or `Err` once the client disconnects.
+    /// count, or `Err` once the client disconnects. A message longer than `buf`
+    /// is cut to its start (all the driver parses of a command) and the rest is
+    /// skipped, so the next read starts at the next message.
     pub fn read_message(&self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.read_once(buf) {
+            Err(err) if err.raw_os_error() == Some(ERROR_MORE_DATA) => {
+                let mut rest = [0u8; 4096];
+                loop {
+                    match self.read_once(&mut rest) {
+                        Ok(_) => return Ok(buf.len()),
+                        Err(err) if err.raw_os_error() == Some(ERROR_MORE_DATA) => continue,
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// One `ReadFile` into `buf`. Fails with `ERROR_MORE_DATA` (after filling
+    /// `buf`) if the message does not fit.
+    fn read_once(&self, buf: &mut [u8]) -> io::Result<usize> {
         let len = buf.len() as Dword;
         let ptr = buf.as_mut_ptr();
         self.overlapped(|ov| unsafe { ReadFile(self.handle, ptr, len, ptr::null_mut(), ov) })

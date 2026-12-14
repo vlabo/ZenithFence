@@ -9,5 +9,10 @@
 //! state -- so no test code lives in the driver itself.
 
 pub mod api;
+// ---- Fault injection ----
+pub mod faults;
+// ---- end fault injection ----
 pub mod loader;
 pub mod sim;
+// ---- Packet shapes ----
+pub mod shapes;

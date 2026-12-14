@@ -53,7 +53,10 @@ impl DriverConnection {
         // The write path only reads the input buffer; the const-cast to `*mut`
         // is sound because the handler never writes through it.
         let mut irp = IRP::for_write(bytes.as_ptr() as *mut u8, bytes.len());
-        unsafe { (self.write_fn)(&mut self.device_object, &mut irp) }
+        let write_fn = self.write_fn;
+        dispatch(CTX_IRP_WRITE, &mut irp, |irp| unsafe {
+            write_fn(&mut self.device_object, irp)
+        })
     }
 
     /// `ReadFile` equivalent: drain pending events into `out`. Returns
@@ -62,7 +65,10 @@ impl DriverConnection {
     /// queue is run down (shutdown), which returns end-of-file.
     pub fn read(&mut self, out: &mut [u8]) -> (usize, NTSTATUS) {
         let mut irp = IRP::for_read(out.as_mut_ptr(), out.len());
-        let status = unsafe { (self.read_fn)(&mut self.device_object, &mut irp) };
+        let read_fn = self.read_fn;
+        let status = dispatch(CTX_IRP_READ, &mut irp, |irp| unsafe {
+            read_fn(&mut self.device_object, irp)
+        });
         (irp.information, status)
     }
 
@@ -83,7 +89,27 @@ impl DriverConnection {
         let copy = input.len().min(out.len());
         out[..copy].copy_from_slice(&input[..copy]);
         let mut irp = IRP::for_ioctl(out.as_mut_ptr(), input.len(), out.len(), control_code);
-        let status = unsafe { control_fn(&mut self.device_object, &mut irp) };
+        let status = dispatch(CTX_IRP_IOCTL, &mut irp, |irp| unsafe {
+            control_fn(&mut self.device_object, irp)
+        });
         (irp.information, status)
     }
 }
+
+// ---- Resource accounting ----
+use crate::accounting::{self, CTX_IRP_IOCTL, CTX_IRP_READ, CTX_IRP_WRITE};
+
+/// Hands `irp` to a dispatch routine like the I/O manager: the IRP is live in
+/// the books until the driver completes it, and the routine runs as driver code.
+#[track_caller]
+fn dispatch(ctx: u16, irp: &mut IRP, routine: impl FnOnce(&mut IRP) -> NTSTATUS) -> NTSTATUS {
+    let address = irp as *const IRP as usize;
+    accounting::irp_dispatched(address);
+    let status = {
+        let _ctx = accounting::enter(ctx);
+        routine(irp)
+    };
+    accounting::irp_returned(address);
+    status
+}
+// ---- end resource accounting ----

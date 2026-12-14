@@ -50,6 +50,11 @@ pub fn get_startup_time_ns() -> u64 {
 /// Mock of `wdk::utils::sleep_ms`: the kernel version waits non-alertably and
 /// fails above APC_LEVEL. The host has no IRQL, so this just sleeps the thread.
 pub fn sleep_ms(milliseconds: u32) -> Result<(), String> {
+    // ---- Fault injection ---- (the real one refuses to wait above APC_LEVEL)
+    if crate::fault::check(crate::fault::Op::Sleep).is_some() {
+        return Err("cannot wait at IRQL 2".to_string());
+    }
+    // ---- end fault injection ----
     std::thread::sleep(std::time::Duration::from_millis(u64::from(milliseconds)));
     Ok(())
 }

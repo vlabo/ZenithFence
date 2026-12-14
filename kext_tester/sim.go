@@ -30,6 +30,12 @@ var protocols = map[int]string{
 // with the verdict policy below, and returns once the script closes the endpoint.
 // Returns the process exit code.
 func runSimulation(pipePath string) int {
+	// The test modes (ZF_EVENT_LOG, ZF_POLICY, ZF_READ_BUFFER; see scripted.go).
+	// Without them nothing below changes.
+	if testModesRequested() {
+		return runTestModes(pipePath)
+	}
+
 	log.Printf("sim: attaching to mock driver %s", pipePath)
 	file, err := kext_interface.OpenSimConn(pipePath, 1024)
 	if err != nil {

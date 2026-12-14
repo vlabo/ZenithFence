@@ -47,7 +47,15 @@ pub struct Injector {
 }
 
 impl Injector {
+    #[track_caller]
     pub fn new() -> Self {
+        // ---- Resource accounting ---- (FwpsInjectionHandleCreate0: transport,
+        // network v4, network v6)
+        crate::accounting::acquire_n(
+            crate::accounting::INJECTION_HANDLE,
+            3,
+            Some(core::panic::Location::caller()),
+        );
         Injector {
             injected: Mutex::new(VecDeque::new()),
         }
@@ -91,6 +99,13 @@ impl Injector {
         if data.is_empty() {
             return Err("inject_net_buffer_list: empty packet".to_string());
         }
+        // ---- Fault injection ---- (the inject call failed; the clone is freed, nothing goes out)
+        if let Some(status) = crate::fault::check(crate::fault::Op::InjectNetwork) {
+            return Err(crate::fault::status_name(status));
+        }
+        // ---- end fault injection ----
+        // ---- Resource accounting ----: the record (and its copy of the bytes) is the harness's.
+        let _host = crate::accounting::suspend();
         self.push(InjectedPacket {
             ipv6: inject_info.ipv6,
             inbound: inject_info.inbound,
@@ -105,10 +120,17 @@ impl Injector {
         &self,
         packet_list: TransportPacketList,
     ) -> Result<(), String> {
+        // ---- Fault injection ---- (the inject call failed; the packet is freed, nothing goes out)
+        if let Some(status) = crate::fault::check(crate::fault::Op::InjectTransport) {
+            return Err(crate::fault::status_name(status));
+        }
+        // ---- end fault injection ----
         // ALE defers for outbound TCP connects legitimately carry no packet
         // data (the connect had none); nothing to record then.
         if let Some(data) = packet_list.net_buffer_list_queue.get_data() {
             if !data.is_empty() {
+                // ---- Resource accounting ----: the record is the harness's.
+                let _host = crate::accounting::suspend();
                 self.push(InjectedPacket {
                     ipv6: packet_list.ipv6,
                     inbound: packet_list.inbound,
@@ -135,6 +157,8 @@ impl Injector {
     }
 
     fn push(&self, packet: InjectedPacket) {
+        // ---- Resource accounting ----: the record is the harness's, not driver memory.
+        let _host = crate::accounting::suspend();
         if let Ok(mut queue) = self.injected.lock() {
             queue.push_back(packet);
         }
@@ -142,6 +166,8 @@ impl Injector {
 
     /// Copies `net_buffer` for a later transport injection. The real one also keeps the remote
     /// address and the control data in the copy; the mock injector reads neither.
+    // ---- Resource accounting ---- (track_caller: the copy is recorded at the driver's call site)
+    #[track_caller]
     pub fn from_ale_callout(
         ipv6: bool,
         _callout_data: &CalloutData,
@@ -157,6 +183,13 @@ impl Injector {
             ipv6,
             inbound,
         })
+    }
+}
+
+// ---- Resource accounting ---- (FwpsInjectionHandleDestroy0 x3)
+impl Drop for Injector {
+    fn drop(&mut self) {
+        crate::accounting::release_n(crate::accounting::INJECTION_HANDLE, 3, None);
     }
 }
 

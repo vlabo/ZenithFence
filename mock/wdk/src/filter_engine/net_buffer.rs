@@ -14,6 +14,10 @@ pub struct NET_BUFFER_LIST {
     /// The kernel tracks this per injection handle; the family here models the
     /// v4-vs-v6 handle split (see `Injector::was_network_packet_injected_by_self`).
     pub injected_by_self: Option<bool>,
+    // ---- Packet shapes ----
+    /// The next net buffer of the same list (the real `NET_BUFFER::Next`): a
+    /// node whose own `next` is unused. Null for a list of one net buffer.
+    pub next_nb: *mut NET_BUFFER_LIST,
 }
 
 impl NET_BUFFER_LIST {
@@ -27,6 +31,7 @@ impl NET_BUFFER_LIST {
             data_offset,
             next: core::ptr::null_mut(),
             injected_by_self: None,
+            next_nb: core::ptr::null_mut(),
         })
     }
 
@@ -42,10 +47,11 @@ impl NET_BUFFER_LIST {
 
 /// Host mock of `wdk::filter_engine::net_buffer::NetBuffer`.
 ///
-/// The real list carries a chain of NET_BUFFERs; the mock models every
-/// `NET_BUFFER_LIST` node as holding exactly one net buffer, so a `NetBuffer`
-/// views the node's bytes and its `data_offset` cursor directly (retreat and
-/// advance move that cursor, like `NdisRetreat/AdvanceNetBufferDataStart`).
+/// The real list carries a chain of NET_BUFFERs; the mock models each net
+/// buffer as a `NET_BUFFER_LIST` node (further ones of a list hang off the head
+/// by `next_nb`), so a `NetBuffer` views the node's bytes and its
+/// `data_offset` cursor directly (retreat and advance move that cursor, like
+/// `NdisRetreat/AdvanceNetBufferDataStart`).
 /// [`NetBuffer::owned_from_bytes`] builds a standalone one for tests.
 pub struct NetBuffer {
     nb: *mut NET_BUFFER_LIST,
@@ -99,6 +105,8 @@ impl NetBuffer {
     }
 
     /// Copies this net buffer into a new, owned single-buffer list.
+    // ---- Resource accounting ---- (track_caller: the copy is recorded at the driver's call site)
+    #[track_caller]
     pub fn clone_as_nbl(&self, _net_allocator: &NetworkAllocator) -> Result<NetBufferList, String> {
         if self.data.is_none() && self.nb.is_null() {
             return Err("net buffer is null".to_string());
@@ -107,7 +115,13 @@ impl NetBuffer {
         if view.is_empty() {
             return Err("can't clone empty packet".to_string());
         }
-        Ok(NetBufferList::owned_from_bytes(view.to_vec()))
+        // ---- Fault injection ---- (the NBL / buffer allocation failed)
+        if let Some(status) = crate::fault::check(crate::fault::Op::CloneNetBuffer) {
+            return Err(format!("failed to allocate net buffer list: {}", crate::fault::status_name(status)));
+        }
+        // ---- end fault injection ----
+        // ---- Resource accounting ----
+        Ok(NetBufferList::tracked(view.to_vec(), core::panic::Location::caller()))
     }
 
     /// Retreats the data start by `size`. Like the real call (which passes no
@@ -121,6 +135,11 @@ impl NetBuffer {
             if size as usize > nb.data_offset {
                 return Err("NDIS_STATUS_RESOURCES".to_string());
             }
+            // ---- Fault injection ---- (the offset is left unchanged, like a failed retreat)
+            if let Some(status) = crate::fault::check(crate::fault::Op::Retreat) {
+                return Err(crate::fault::status_name(status));
+            }
+            // ---- end fault injection ----
             nb.data_offset -= size as usize;
         }
         if auto_advance {
@@ -147,7 +166,7 @@ impl Drop for NetBuffer {
     }
 }
 
-/// Host mock of `NetBufferIter`. Yields the single net buffer of a mock list.
+/// Host mock of `NetBufferIter`. Yields the net buffers of a mock list (`next_nb` chain).
 pub struct NetBufferIter(*mut NET_BUFFER_LIST);
 
 impl NetBufferIter {
@@ -164,8 +183,8 @@ impl Iterator for NetBufferIter {
             return None;
         }
         let current = self.0;
-        // One net buffer per mock list node.
-        self.0 = core::ptr::null_mut();
+        // ---- Packet shapes ----: the list's further net buffers, if any.
+        self.0 = unsafe { (*current).next_nb };
         Some(NetBuffer::new(current))
     }
 }
@@ -180,6 +199,10 @@ impl Iterator for NetBufferIter {
 pub struct NetBufferList {
     pub(crate) nbl: *mut NET_BUFFER_LIST,
     data: Option<Vec<u8>>,
+    // ---- Resource accounting ----
+    /// Accounting id of an owned copy (`accounting::NET_BUFFER_LIST`); 0 when
+    /// not tracked (a borrowed list).
+    acct: u64,
 }
 
 impl NetBufferList {
@@ -187,23 +210,38 @@ impl NetBufferList {
         NetBufferList {
             nbl,
             data: None,
+            acct: 0,
         }
     }
 
     /// Test helper: build an *owned* NBL directly from bytes (so `get_data` /
     /// `get_data_mut` return `Some`). Useful for exercising redirect/checksum.
+    #[track_caller]
     pub fn owned_from_bytes(bytes: Vec<u8>) -> NetBufferList {
+        // ---- Resource accounting ----
+        Self::tracked(bytes, core::panic::Location::caller())
+    }
+
+    // ---- Resource accounting ----
+    /// An owned copy, recorded as acquired at `site` (`wrap_packet_in_nbl`:
+    /// the list, its net buffer, the MDL and the packet buffer).
+    fn tracked(bytes: Vec<u8>, site: &'static core::panic::Location<'static>) -> NetBufferList {
+        use crate::accounting;
+        let acct = accounting::acquire(accounting::NET_BUFFER_LIST, Some(site));
+        accounting::add_bytes(accounting::NET_BUFFER_LIST, bytes.len() as i64);
         NetBufferList {
             nbl: core::ptr::null_mut(),
             data: Some(bytes),
+            acct,
         }
     }
+    // ---- end resource accounting ----
 
     pub fn iter(&self) -> NetBufferListIter {
         NetBufferListIter(self.nbl)
     }
 
-    /// Iterates over every net buffer in this list (one, in the mock).
+    /// Iterates over every net buffer in this list (the `next_nb` chain).
     pub fn iter_net_buffers(&self) -> NetBufferIter {
         NetBufferIter(self.nbl)
     }
@@ -242,6 +280,7 @@ impl NetBufferList {
         Ok(())
     }
 
+    #[track_caller]
     pub fn clone(&self, _net_allocator: &NetworkAllocator) -> Result<NetBufferList, String> {
         let copy = if let Some(d) = &self.data {
             d.clone()
@@ -257,10 +296,8 @@ impl NetBufferList {
                 nbl.data[start..].to_vec()
             }
         };
-        Ok(NetBufferList {
-            nbl: core::ptr::null_mut(),
-            data: Some(copy),
-        })
+        // ---- Resource accounting ----
+        Ok(NetBufferList::tracked(copy, core::panic::Location::caller()))
     }
 
     pub fn get_data_mut(&mut self) -> Option<&mut [u8]> {
@@ -287,6 +324,22 @@ impl NetBufferList {
     }
 }
 
+// ---- Resource accounting ----
+/// Like the real one, dropping an owned copy frees it (`free_net_buffer`). An
+/// injected copy is dropped by the mock injector right away: the mock injection
+/// completes at once.
+impl Drop for NetBufferList {
+    fn drop(&mut self) {
+        use crate::accounting;
+        if self.acct != 0 {
+            let len = self.data.as_ref().map_or(0, Vec::len) as i64;
+            accounting::add_bytes(accounting::NET_BUFFER_LIST, -len);
+            accounting::release(accounting::NET_BUFFER_LIST, self.acct, None);
+        }
+    }
+}
+// ---- end resource accounting ----
+
 pub struct NetBufferListIter(*mut NET_BUFFER_LIST);
 
 impl NetBufferListIter {
@@ -306,7 +359,8 @@ impl Iterator for NetBufferListIter {
                 return Some(NetBufferList {
                     nbl: current,
                     data: None,
-                        });
+                    acct: 0,
+                });
             }
             None
         }
@@ -317,11 +371,25 @@ impl Iterator for NetBufferListIter {
 pub struct NetworkAllocator;
 
 impl NetworkAllocator {
+    #[track_caller]
     pub fn new() -> Self {
+        // ---- Resource accounting ---- (NdisAllocateNetBufferListPool)
+        crate::accounting::acquire_n(
+            crate::accounting::NBL_POOL,
+            1,
+            Some(core::panic::Location::caller()),
+        );
         NetworkAllocator
     }
 
     pub fn free_net_buffer(_nbl: *mut NET_BUFFER_LIST) {}
+}
+
+// ---- Resource accounting ---- (NdisFreeNetBufferListPool)
+impl Drop for NetworkAllocator {
+    fn drop(&mut self) {
+        crate::accounting::release_n(crate::accounting::NBL_POOL, 1, None);
+    }
 }
 
 impl Default for NetworkAllocator {

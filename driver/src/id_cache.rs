@@ -14,8 +14,8 @@ use crate::{
 
 pub const PACKET_MISSING_ID: u64 = u64::MAX;
 
-/// The most packets held for a verdict at once. Each one is a copy of up to an MTU-sized packet,
-/// so this bounds the memory a stalled user space can make the driver hold to a few megabytes.
+/// The most packets held for a verdict at once. This bounds the memory a stalled user space can
+/// make the driver hold to 3.75 MiB (the entry array, allocated at load) + packet payload.
 /// Callers check `is_full` before capturing a packet, so concurrent callouts can overshoot it by
 /// about one entry per processor.
 pub const MAX_PENDING_PACKETS: usize = 32_768;

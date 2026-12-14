@@ -4,9 +4,17 @@
 //! crate consumes, backed by ordinary host data structures (Vec, UnsafeCell,
 //! VecDeque) instead of kernel objects. No `windows_sys`, no FFI, no `#[link]`.
 
+// ---- Resource accounting ----
+// Leak and double-free detection for the resources the driver takes from the
+// mock kernel (see accounting.rs).
+pub mod accounting;
+// ---- end resource accounting ----
 pub mod connection;
 pub mod consts;
 pub mod driver;
+// ---- Fault injection ----
+pub mod fault;
+// ---- end fault injection ----
 pub mod filter_engine;
 pub mod interface;
 pub mod ioqueue;

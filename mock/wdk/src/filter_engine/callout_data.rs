@@ -42,7 +42,15 @@ impl ClassifyDefer {
     /// effect, a `Reauthorization` is reported as still held by its filter.
     pub fn resolve(mut self) -> DeferResolution {
         match &mut self {
-            ClassifyDefer::Initial(_, packet_list) => {
+            ClassifyDefer::Initial(context, packet_list) => {
+                // ---- Resource accounting ---- (FwpsCompleteOperation0; the
+                // handle is the accounting id, 0 once completed, as in the real one)
+                crate::accounting::release(
+                    crate::accounting::CLASSIFY_PEND,
+                    *context as u64,
+                    None,
+                );
+                *context = 0;
                 DeferResolution::Completed(packet_list.take())
             }
             ClassifyDefer::Reauthorization(_, packet_list) => {
@@ -57,7 +65,26 @@ impl ClassifyDefer {
 /// so the driver is held to the same rules as against the real type (no moving
 /// fields out of a `ClassifyDefer`).
 impl Drop for ClassifyDefer {
-    fn drop(&mut self) {}
+    fn drop(&mut self) {
+        // ---- Resource accounting ----: the real drop completes a pended
+        // operation dropped without `resolve` (and logs an error).
+        if let ClassifyDefer::Initial(context, _) = self {
+            if *context != 0 {
+                use crate::accounting;
+                let id = *context as u64;
+                accounting::error(
+                    accounting::ERR_PEND_DROPPED,
+                    accounting::CLASSIFY_PEND,
+                    id,
+                    None,
+                    "pended classify dropped without resolve; completed by the drop safety net"
+                        .to_string(),
+                );
+                accounting::release(accounting::CLASSIFY_PEND, id, None);
+                *context = 0;
+            }
+        }
+    }
 }
 
 /// Host mock of `wdk::filter_engine::callout_data::CalloutData`.
@@ -169,14 +196,34 @@ impl<'a> CalloutData<'a> {
         self.layer_data as *mut c_void
     }
 
+    // ---- Resource accounting ---- (track_caller: recorded at the driver's call site)
+    #[track_caller]
     pub fn pend_operation(
         &mut self,
         packet_list: Option<TransportPacketList>,
     ) -> Result<ClassifyDefer, String> {
-        Ok(ClassifyDefer::Initial(0, packet_list))
+        // ---- Fault injection ---- (FwpsPendOperation0 failed: `check_ntstatus` reports its name)
+        if let Some(status) = crate::fault::check(crate::fault::Op::PendOperation) {
+            return Err(crate::fault::status_name(status));
+        }
+        // ---- end fault injection ----
+        // FwpsPendOperation0. The completion handle the mock hands out is the
+        // accounting id (non-zero, like a real handle).
+        let id = crate::accounting::acquire(
+            crate::accounting::CLASSIFY_PEND,
+            Some(core::panic::Location::caller()),
+        );
+        Ok(ClassifyDefer::Initial(id as isize, packet_list))
     }
 
+    #[track_caller]
     pub fn pend_filter_rest(&mut self, packet_list: Option<TransportPacketList>) -> ClassifyDefer {
+        // ---- Resource accounting ----: held by the filter until the filters
+        // are reset or removed (FilterEngine).
+        crate::accounting::acquire(
+            crate::accounting::FILTER_HELD,
+            Some(core::panic::Location::caller()),
+        );
         ClassifyDefer::Reauthorization(self.callout_id, packet_list)
     }
 

@@ -76,6 +76,12 @@ impl Pumps {
                 let mut buf = [0u8; 4096];
                 let (n, status) = evt_conn.read(&mut buf);
                 if status == STATUS_END_OF_FILE || status != STATUS_SUCCESS {
+                    // The driver ran its event queue down (a Shutdown command, or the unload):
+                    // the agent's read on the device ends here too. Hang up so the agent sees
+                    // it, instead of waiting on a pipe nothing writes to anymore; that also ends
+                    // the command pump.
+                    evt_pipe.disconnect();
+                    evt_stop.store(true, Ordering::Relaxed);
                     break;
                 }
                 if n == 0 {
@@ -96,10 +102,12 @@ impl Pumps {
         });
 
         // Command pump: pipe -> driver. One command message per read; ends when
-        // the agent disconnects.
+        // the agent disconnects. The device takes a write of any length, so the
+        // buffer is far larger than any command; a longer message is cut to its
+        // start (see `read_message`), the part the driver parses.
         let cmd_pipe = Arc::clone(server);
         let commands = thread::spawn(move || {
-            let mut buf = [0u8; 512];
+            let mut buf = vec![0u8; 64 * 1024];
             loop {
                 match cmd_pipe.read_message(&mut buf) {
                     Ok(0) => continue,

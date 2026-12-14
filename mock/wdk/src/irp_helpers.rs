@@ -22,7 +22,9 @@ use crate::kernel_types::{
 /// Completes `irp` successfully without transferring data, for requests that
 /// need no work from the driver (opening, cleaning up and closing a handle).
 /// Returns the status for the dispatch routine.
+#[track_caller]
 pub fn complete_empty(irp: &mut IRP) -> NTSTATUS {
+    completed(irp); // ---- Resource accounting ----
     irp.information = 0;
     irp.status = STATUS_SUCCESS;
     STATUS_SUCCESS
@@ -84,7 +86,11 @@ impl<'a> ReadRequest<'a> {
 
     /// Completes the request with the outcome that was set. Returns the status
     /// for the dispatch routine.
+    #[track_caller]
     pub fn complete(self) -> NTSTATUS {
+        if let Some(irp) = &self.irp {
+            completed(irp); // ---- Resource accounting ----
+        }
         self.status
     }
 
@@ -165,10 +171,12 @@ impl<'a> WriteRequest<'a> {
 
     /// Completes the request successfully. Returns the status for the dispatch
     /// routine.
+    #[track_caller]
     pub fn complete(mut self) -> NTSTATUS {
         self.status = STATUS_SUCCESS;
         if let Some(irp) = self.irp.as_mut() {
             irp.status = STATUS_SUCCESS;
+            completed(irp); // ---- Resource accounting ----
         }
         STATUS_SUCCESS
     }
@@ -225,22 +233,26 @@ impl<'a> DeviceControlRequest<'a> {
 
     /// Completes the request, returning the bytes written with `write`. Returns
     /// the status for the dispatch routine.
+    #[track_caller]
     pub fn complete(mut self) -> NTSTATUS {
         self.status = STATUS_SUCCESS;
         if let Some(irp) = self.irp.as_mut() {
             irp.information = self.fill_index;
             irp.status = STATUS_SUCCESS;
+            completed(irp); // ---- Resource accounting ----
         }
         STATUS_SUCCESS
     }
 
     /// Completes the request as not implemented. Returns the status for the
     /// dispatch routine.
+    #[track_caller]
     pub fn not_implemented(mut self) -> NTSTATUS {
         self.status = STATUS_NOT_IMPLEMENTED;
         if let Some(irp) = self.irp.as_mut() {
             irp.information = 0;
             irp.status = STATUS_NOT_IMPLEMENTED;
+            completed(irp); // ---- Resource accounting ----
         }
         STATUS_NOT_IMPLEMENTED
     }
@@ -263,3 +275,14 @@ unsafe fn system_buffer<'a>(irp: &IRP, length: usize) -> &'a mut [u8] {
     }
     core::slice::from_raw_parts_mut(irp.system_buffer, length)
 }
+
+// ---- Resource accounting ----
+/// IoCompleteRequest: the IRP leaves the driver.
+#[track_caller]
+fn completed(irp: &IRP) {
+    crate::accounting::irp_completed(
+        irp as *const IRP as usize,
+        Some(core::panic::Location::caller()),
+    );
+}
+// ---- end resource accounting ----
