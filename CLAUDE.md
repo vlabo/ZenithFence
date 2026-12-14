@@ -107,7 +107,7 @@ Treated as temporary verdict — no cache entry, every packet sent to user space
 | `driver/src/entry.rs` | `driver_entry` (driver init), IRP dispatch table, I/O routing |
 | `driver/src/device.rs` | `DeviceContext` — global state, `read()`, `write()`, command processing |
 | `driver/src/connection.rs` | `Connection`, `Verdict` enum, bandwidth tracking |
-| `driver/src/connection_cache.rs` | Per-port arrays, RCU-style concurrent access, eviction (ended: 1 min; stale: UDP 2 min, TCP 3 h) |
+| `driver/src/connection_cache.rs` | Per-port arrays, RCU-style concurrent access, eviction (ended: 1 min; stale fallback: UDP 5 min, TCP 2 h 4 min) |
 | `driver/src/ale_callouts.rs` | ALE Auth + Endpoint/Resource-release callout logic |
 | `driver/src/packet_callouts.rs` | Packet-layer callout logic (inbound + outbound) |
 | `driver/src/callouts.rs` | Callout registration list |

@@ -85,8 +85,8 @@ unsafe extern "system" fn driver_unload(object: *const DRIVER_OBJECT) {
 }
 
 /// Opening, cleaning up and closing a handle need no work from the driver; they only have to succeed.
-// TODO: Closing the agent's handle leaves its pended packets to the 30 s timeout and keeps the
-// cached verdicts. Decide on a policy for an agent that goes away (see `interface::init_driver_object`).
+/// An agent that goes away leaves its pended ALE packets to the verdict timeout and its packet-layer
+/// copies queued until a verdict or the driver unloads; the cached verdicts stay.
 unsafe extern "system" fn driver_open_close(
     _device_object: &mut DEVICE_OBJECT,
     irp: &mut IRP,
