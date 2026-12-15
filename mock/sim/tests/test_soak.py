@@ -115,16 +115,15 @@ def _scripts():
     many = [make_key(TCP, "10.0.0.1", 41000 + i, "93.184.215.14", 443) for i in range(150)]
 
     return {
-        # Driver bug. A connection that saw no traffic for over its stale window (TCP: 2 h 4 min)
+        # ZF-07, fixed. A connection that saw no traffic for over its stale window (TCP: 2 h 4 min)
         # ends (its port is released: connection_end #1), and the agent's next
-        # CleanEndedConnections, within the minute an ended connection is kept, evicts it as stale
-        # and reports it again (connection_end #2 for the same connection, connection_cache.rs:245
-        # has no `!has_ended()`). The model (strict) expects the ended connection to be left alone.
+        # CleanEndedConnections, within the minute an ended connection is kept, used to evict it as
+        # stale and report it again. An ended connection is left to its one-minute window.
         "stale_eviction_reports_ended_again": [
             connect(web, plan=3),
             Op("clock_jump", {"quanta": LONG_JUMP_QUANTA}),  # 7470 s: stale
             Op("resource_release", {"proto": TCP, "port": 40000, "v6": False}),  # end, reported
-            Op("clean_ended"),  # reported again
+            Op("clean_ended"),  # left alone: it ended, its end was reported
         ],
         # ZF-04, fixed. A new connection with the same 5-tuple, within the minute the ended one is
         # kept, is a new socket: get_verdict takes the ended entry as absent at ALE, the
@@ -220,15 +219,9 @@ class RegressionTests(unittest.TestCase):
         if not passed:
             self.fail(report)
 
-    # ZF-07 (docs/sim-findings.md)
-    @unittest.expectedFailure  # driver bug: connection_cache.rs:245 evicts ended connections as stale
+    # ZF-07 (docs/sim-findings.md), fixed
     def test_stale_eviction_reports_ended_again(self):
         self.run_script("stale_eviction_reports_ended_again", strict=True)
-
-    def test_stale_eviction_reports_ended_again_as_today(self):
-        # The same script with the model's allowance: shows the second report is the only
-        # difference.
-        self.run_script("stale_eviction_reports_ended_again")
 
     # ZF-04 (docs/sim-findings.md)
     def test_reused_tuple_is_decided_again(self):

@@ -92,16 +92,22 @@ class PipeAgent:
                     break
                 if not data:
                     break
-                for event in stream.feed(data):
-                    self.events.append(event)
-                    reply = self._policy(event)
-                    if isinstance(reply, (bytes, bytearray)):
-                        self._write(bytes(reply))
-                    elif isinstance(reply, (list, tuple)):
-                        for command in reply:
-                            self._write(bytes(command))
-                    elif reply is not None and event.id is not None:
-                        self._write(verdict_command(event.id, int(reply)))
+                try:
+                    for event in stream.feed(data):
+                        self.events.append(event)
+                        reply = self._policy(event)
+                        if isinstance(reply, (bytes, bytearray)):
+                            self._write(bytes(reply))
+                        elif isinstance(reply, (list, tuple)):
+                            for command in reply:
+                                self._write(bytes(command))
+                        elif reply is not None and event.id is not None:
+                            self._write(verdict_command(event.id, int(reply)))
+                except OSError:
+                    # The endpoint went away while answering (the sim closed while a reply was
+                    # on its way; on Windows a write to a closing pipe fails with EINVAL): the
+                    # same as a read that finds it gone.
+                    break
         except Exception as err:
             self._error = err
         finally:

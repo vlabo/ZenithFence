@@ -43,38 +43,38 @@ findings depend on:
 | [ZF-03](#zf-03) | **Fixed** (`fix/idle-flow-eviction`): more than 4 IPv6 extension headers were keyed as the wrong flow | Driver bug, fail-open | Medium-high | 1 regression | Code |
 | [ZF-04](#zf-04) | **Fixed** (`fix/idle-flow-eviction`): a new socket on a recently closed 5-tuple inherited the old verdict | Driver bug | High | 3 regression | Code |
 | [ZF-05](#zf-05) | **Fixed** (`fix/idle-flow-eviction`): an idle TCP connection was evicted after 2 minutes | Driver bug | High | 1 regression | Code |
-| [ZF-06](#zf-06) | Endpoint closure ends an already ended connection again | Driver bug | Low-medium | 2 failing | Code |
-| [ZF-07](#zf-07) | Stale eviction reports an ended connection ended again | Driver bug | Medium | 3 failing | Code |
+| [ZF-06](#zf-06) | **Fixed** (`fix/idle-flow-eviction`): endpoint closure ended an already ended connection again | Driver bug | Low-medium | 2 regression | Code |
+| [ZF-07](#zf-07) | **Fixed** (`fix/idle-flow-eviction`): stale eviction reported an ended connection ended again | Driver bug | Medium | 3 regression | Code |
 | [ZF-08](#zf-08) | **Fixed** (`fix/idle-flow-eviction`): a held flow's later fragment in the same classify was lost | Driver bug | Medium | 1 regression | Code |
 | [ZF-09](#zf-09) | **Fixed** (`fix/idle-flow-eviction`): the TCP checksum was recomputed over a lone first fragment | Driver bug | Medium | 1 regression | Code |
 | [ZF-10](#zf-10) | **Fixed** (`fix/idle-flow-eviction`): the IPv6 Fragment header's reserved byte was read as its length | Driver bug | Low | 1 regression | Code |
-| [ZF-11](#zf-11) | An event split across two reads can get a torn payload | Driver bug | Low | 1 failing | Code |
-| [ZF-12](#zf-12) | Log lines added during a flush are lost and leaked | Driver bug | Low | 2 failing | Code |
-| [ZF-13](#zf-13) | A failed filter removal at shutdown leaves filters with no callout | Driver bug | Medium-low | 1 failing | Code |
-| [ZF-14](#zf-14) | The packet cache preallocation at load cannot fail cleanly | Driver bug | Low | 1 failing | Code |
-| [ZF-15](#zf-15) | A failed outbound pend leaves an undecided cache entry | Driver bug | Low | 1 failing | Test only |
-| [ZF-16](#zf-16) | A clone failure at ALE is silent | Driver bug | Low | 1 failing | Code |
-| [ZF-17](#zf-17) | An inject failure at shutdown is not logged | Driver bug | Low | 1 failing | Code |
+| [ZF-11](#zf-11) | **Fixed** (`fix/idle-flow-eviction`): an event split across two reads could get a torn payload | Driver bug | Low | 1 regression | Code |
+| [ZF-12](#zf-12) | **Fixed** (`fix/idle-flow-eviction`): log lines added during a flush were lost and leaked | Driver bug | Low | 2 regression | Code |
+| [ZF-13](#zf-13) | **Fixed** (`fix/idle-flow-eviction`): a failed filter removal at shutdown left filters with no callout | Driver bug | Medium-low | 1 regression | Code |
+| [ZF-14](#zf-14) | **Fixed** (`fix/idle-flow-eviction`): the packet cache preallocation at load could not fail cleanly | Driver bug | Low | 1 regression | Code |
+| [ZF-15](#zf-15) | **Fixed** (`fix/idle-flow-eviction`): a failed outbound pend left an undecided cache entry | Driver bug | Low | 1 regression | Code |
+| [ZF-16](#zf-16) | **Fixed** (`fix/idle-flow-eviction`): a clone failure at ALE was silent | Driver bug | Low | 1 regression | Code |
+| [ZF-17](#zf-17) | **Fixed** (`fix/idle-flow-eviction`): an inject failure at shutdown was not logged | Driver bug | Low | 1 regression | Code |
 | [ZF-18](#zf-18) | A late per-packet answer overwrites a newer rule update | Needs a decision | Medium | 1 pinned | Code |
-| [ZF-19](#zf-19) | Releasing a listening port ends the connections it accepted | Needs a decision | Medium | 1 failing | Test only |
-| [ZF-20](#zf-20) | A port release reports the release's pid, not the connection's | Needs a decision | Low | 1 failing | Test only |
-| [ZF-21](#zf-21) | The first inbound packet of a connection is not counted | Needs a decision | Low | 1 failing | Code |
-| [ZF-22](#zf-22) | An inbound TCP segment with a bad checksum is "repaired" | Needs a decision | Medium | 1 failing | Test only |
+| [ZF-19](#zf-19) | **Fixed** (`fix/idle-flow-eviction`): releasing a listening port ended the connections it accepted | Driver bug | Medium | 1 regression | Code |
+| [ZF-20](#zf-20) | **Decided** (`fix/idle-flow-eviction`): a port release reported the release's pid, not the connection's | Driver | Low | 1 regression | Code |
+| [ZF-21](#zf-21) | **Fixed** (`fix/idle-flow-eviction`): the first inbound packet of a connection was not counted | Driver bug | Low | 1 regression | Code |
+| [ZF-22](#zf-22) | **Fixed** (`fix/idle-flow-eviction`): an inbound TCP segment with a bad checksum was "repaired" | Driver bug | Medium | 2 regression | Code |
 | [ZF-23](#zf-23) | An agent verdict of 0 (UNDECIDED) is accepted | Needs a decision | Low | 1 pinned | Code |
 | [ZF-24](#zf-24) | Later fragments are not counted | Needs a decision | Low | 1 pinned | Code |
 | [ZF-25](#zf-25) | AH is not walked as an extension header | Needs a decision | Low | 1 pinned | Test only |
 | [ZF-26](#zf-26) | A failed callout unregister at unload is ignored | Driver, to investigate | Possibly high | none | Code only |
 | [ZF-27](#zf-27) | Smaller teardown and logging issues | Driver, low | Low | none | Test only |
-| [ZF-28](#zf-28) | `KextFile.Close` and `Cancel` hang while a read is pending | Go library bug | Medium | 1 failing, 2 skips | Code |
+| [ZF-28](#zf-28) | **Fixed** (`fix/idle-flow-eviction`): `KextFile.Close` and `Cancel` hung while a read was pending (the device read still cannot be cancelled) | Go library bug | Medium | 3 regression | Code |
 | [ZF-29](#zf-29) | `RecvInfo` reads a frame with one `Read`, not `io.ReadFull` | Go library bug | Low | 1 skip | Code |
 | [ZF-30](#zf-30) | A zero-length frame at the end of the data reads as end of stream | Go library, questionable | Low | 1 skip | Code |
 | [ZF-31](#zf-31) | `RecvInfo` trusts the frame's size field and the info type | Go library, to investigate | Low | none | Code only |
-| [ZF-32](#zf-32) | `kext_tester` answers info-only events | `kext_tester` bug | Low | 1 failing | Code |
-| [ZF-33](#zf-33) | `kext_tester` panics on connection updates | `kext_tester` bug | Low | 1 failing | Code |
+| [ZF-32](#zf-32) | **Fixed** (`fix/idle-flow-eviction`): `kext_tester` answered info-only events | `kext_tester` bug | Low | 1 regression | Code |
+| [ZF-33](#zf-33) | **Fixed** (`fix/idle-flow-eviction`): `kext_tester` panicked on connection updates | `kext_tester` bug | Low | 1 regression | Code |
 | [ZF-34](#zf-34) | Gaps in the sim and the test infrastructure | Sim / tests | — | — | — |
 | [ZF-35](#zf-35) | Documentation that does not match the code | Docs | — | — | — |
 
-33 tests show the open findings: 29 Python expected failures and 4 Go skips.
+No Python test is an expected failure any more. 2 Go skips show the open findings (ZF-29, ZF-30).
 
 ---
 
@@ -148,23 +148,23 @@ findings depend on:
 - **Pinned:** `test_soak.py` `RegressionTests.test_outbound_packet_without_entry` (after a 2 h 4 min idle, an outbound packet with no entry is cached undecided with pid 0 and asked of the agent; an inbound one is permitted with nothing cached)
 
 ### ZF-06
-**Endpoint closure ends an already ended connection again.**
+**Fixed on `fix/idle-flow-eviction`.** **Endpoint closure ended an already ended connection again.**
 
 - **Where:** [connection_cache.rs:150-160](../driver/src/connection_cache.rs#L150). `end_connection` calls `conn.end()` and the callback with no `has_ended()` check. `end_all_on_port` does check ([:177](../driver/src/connection_cache.rs#L177)).
 - **What happens:** a port release followed by the endpoint closure (or a repeated closure) sends a second `connection_end` and moves the end time forward. Release-then-close does it for 24 of 24 connections; racing the two, 8 of 24.
 - **Expected:** one end event per connection.
-- **Failing tests:**
+- **Fix:** `Connection::end` is a compare-exchange on the end time and returns whether this call ended the connection. `end_connection` and `end_all_on_port` report only then, so the first end time is kept and two signals racing on two CPUs report it once.
+- **Regression tests:**
   - `test_lifecycle.py` `EndpointCloseTests.test_connection_end_is_sent_only_once`
   - `test_concurrency.py` `TeardownRaceTests.test_resource_release_and_endpoint_close_end_a_connection_once`
 
 ### ZF-07
-**Stale eviction reports an ended connection ended again.**
+**Fixed on `fix/idle-flow-eviction`.** **Stale eviction reported an ended connection ended again.**
 
 - **Where:** [connection_cache.rs:245-251](../driver/src/connection_cache.rs#L245). The stale branch does not skip ended connections, and [device.rs:538-545](../driver/src/device.rs#L538) sends an end event for each one evicted.
 - **What happens:** a connection idle past its stale window (UDP 5 min, TCP 2 h 4 min; on `main` 2 min for both) is closed (end event #1). The next CleanEndedConnections, within the minute the ended entry is kept, evicts it as stale and sends end event #2. 10 of 12 random soak seeds hit it on `main`; on this branch a random seed hits it only after a long clock jump (past the TCP window) or 5 min of UDP idle.
-- **Status:** still open on `fix/idle-flow-eviction`. The per-protocol windows only change how long the connection must have been idle before its close.
-- **Likely fix:** `!conn.has_ended() &&` in the stale condition.
-- **Failing tests:**
+- **Fix:** the stale branch of `ports_clean_ended` skips ended connections; they are removed silently by the one-minute rule. The soak model's `stale_eviction_reports_ended_again` allowance is gone (`KNOWN_ISSUES` is empty).
+- **Regression tests:**
   - `test_lifecycle.py` `CleanEndedTests.test_ended_idle_connection_is_not_reported_again`
   - `test_go_agent.py` `CleanEndedConnectionsTests.test_a_connection_is_reported_ended_once`
   - `test_soak.py` `RegressionTests.test_stale_eviction_reports_ended_again`
@@ -185,7 +185,7 @@ findings depend on:
 
 - **Where:** [packet_callouts.rs:338](../driver/src/packet_callouts.rs#L338) calls `recalc_header_checksums` (packet_util.rs) on the copy.
 - **What happens:** an IPv4 TCP first fragment's checksum covers the whole segment. Recomputed over the fragment alone, the reassembled segment fails its checksum, and the receiver drops it after the agent accepted the flow. UDP is spared, because smoltcp rejects the UDP length.
-- **Fix:** `recalc_header_checksums` ([packet_util.rs](../driver/src/packet_util.rs)) fills the IPv4 header checksum and then leaves the transport bytes of any fragment (MF set or offset not 0) alone. Inbound, a corrupt checksum on a non-fragment is still repaired: that is [ZF-22](#zf-22).
+- **Fix:** `recalc_header_checksums` ([packet_util.rs](../driver/src/packet_util.rs)) fills the IPv4 header checksum and then leaves the transport bytes of any fragment (MF set or offset not 0) alone. Inbound, a corrupt checksum on a non-fragment was still repaired: that was [ZF-22](#zf-22).
 - **Regression test:** `test_packet_shapes.py` `FragmentTests.test_tcp_first_fragment_keeps_its_checksum`
 
 ### ZF-10
@@ -199,68 +199,72 @@ findings depend on:
 ## Driver: events and logging
 
 ### ZF-11
-**An event split across two reads can get a torn payload.**
+**Fixed on `fix/idle-flow-eviction`.** **An event split across two reads could get a torn payload.**
 
 - **Where:**
   - [device.rs:217](../driver/src/device.rs#L217) `write_event` keeps the rest of an event that does not fit in `PendingEvent`.
   - On the next read, [event.rs:42-49](../driver/src/event.rs#L42) `Event::write` looks the payload up again in the packet cache.
   - [id_cache.rs:100-110](../driver/src/id_cache.rs#L100) `with_payload` gives an empty payload for a packet that is gone, which `info.rs` sends as zeros.
 - **What happens:** if the packet expires or is resolved between the two reads, the agent gets a frame whose payload is real at the start and zeros after. It happened in 6 of 6 runs on `main`. On `fix/idle-flow-eviction` only a pended ALE packet expires (30 s); a packet-layer copy never does ([id_cache.rs](../driver/src/id_cache.rs) `pop_expired`), so for a copy only a verdict between the two reads can tear it.
-- **Expected:** a started event is finished with the bytes it started with.
-- **Failing test:** `test_concurrency.py` `ClockRaceTests.test_event_cut_by_a_read_keeps_a_consistent_payload`. On this branch it tears pended outbound UDP connects (ALE packets) by letting them expire, since a copy no longer expires (5 of 5 runs).
+- **Fix:** when an event does not fit in the read, [device.rs](../driver/src/device.rs) `write_event` copies its payload (`IdCache::copy_payload`), and `PendingEvent` keeps the copy with the event, so the rest is serialized from the same bytes. The copy is allocated fallibly before the packet cache's lock; with no memory it is empty, and the event is sent with a zero payload from start to end.
+- **Regression test:** `test_concurrency.py` `ClockRaceTests.test_event_cut_by_a_read_keeps_a_consistent_payload`. It tears pended outbound UDP connects (ALE packets) by letting them expire.
 
 ### ZF-12
-**Log lines added during a flush are lost and leaked.**
+**Fixed on `fix/idle-flow-eviction`.** **Log lines added during a flush were lost and leaked.**
 
 - **Where:**
   - [logger.rs:15-23](../driver/src/logger.rs#L15) `add_line` reserves a slot with `END_INDEX.fetch_add`, then allocates the line and stores it.
   - [logger.rs:25-44](../driver/src/logger.rs#L25) `flush` finds the reserved slot still empty and moves `START_INDEX` past it ([:42](../driver/src/logger.rs#L42)).
 - **What happens:** 1–3 % of lines are never delivered. The line stored late stays in the ring until it wraps; at unload it is a leaked heap block. Memory safety is not affected.
-- **Expected:** every line is delivered or freed exactly once.
-- **Failing tests:**
+- **Fix:** in [logger.rs](../driver/src/logger.rs), `flush` moves `START_INDEX` only up to the first slot it found still empty, so the next flush looks at that slot again and a line stored late is delivered then. Only one flush runs at a time (a concurrent one returns nothing, its lines go out with the running one): otherwise a slot another flush just emptied looks like one still being stored, and the start index sticks. `add_line` allocates the line before it reserves the slot.
+- **Rejected:** scanning the whole ring on every flush. It is correct but slow when the agent flushes often while lines are being added (the leak test's agent answers every log line with GetLogs, and its queue stopped draining).
+- **Regression tests:**
   - `test_concurrency.py` `PipeRaceTests.test_log_lines_survive_concurrent_flushes`
   - `test_leaks.py` `LogRingLeakTests.test_log_lines_logged_while_flushing_are_freed`
 
 ## Driver: failure paths (from fault injection)
 
 ### ZF-13
-**A failed filter removal at shutdown leaves filters with no callout.**
+**Fixed on `fix/idle-flow-eviction`.** **A failed filter removal at shutdown left filters with no callout.**
 
 - **Where:** [device.rs:545-561](../driver/src/device.rs#L545). `shutdown` unregisters the callouts even when `unregister_filters` failed. The filters are added without `FWPM_FILTER_FLAG_PERMIT_IF_CALLOUT_UNREGISTERED` ([wdk/src/filter_engine/ffi.rs:196](../wdk/src/filter_engine/ffi.rs#L196)).
 - **What happens:** WFP treats a filter whose callout is gone as BLOCK, so all traffic on the 12 layers is blocked from Shutdown until unload. The session is dynamic, so the filters go away at unload. The second `shutdown()` from the unload does not retry the removal.
 - **Expected:** no filter left pointing at an unregistered callout (keep the callouts while their filters remain, or retry).
-- **Failing test:** `test_faults.py` `TeardownFaultTests.test_callouts_stay_registered_while_their_filters_do`
+- **Fix:** `shutdown` tries the filter removal on every call (a no-op once they are gone) and unregisters the callouts only after it succeeded. Until then the callouts stay: with the shutdown started they permit everything and pend nothing. The unload's `shutdown()` retries the removal. If that fails too, `FilterEngine::drop` still unregisters the callouts before closing the session (a short window, until the dynamic session's filters go).
+- **Regression test:** `test_faults.py` `TeardownFaultTests.test_callouts_stay_registered_while_their_filters_do`
 
 ### ZF-14
-**The packet cache preallocation at load cannot fail cleanly.**
+**Fixed on `fix/idle-flow-eviction`.** **The packet cache preallocation at load could not fail cleanly.**
 
 - **Where:** [id_cache.rs:44](../driver/src/id_cache.rs#L44): `VecDeque::with_capacity(MAX_PENDING_PACKETS)`, about 3.5 MB, allocated infallibly. Compare [connection_cache.rs:33](../driver/src/connection_cache.rs#L33), which checks for null.
 - **What happens:** a refused allocation aborts the process in the sim; in the kernel it would be a bugcheck.
-- **Expected:** `DriverEntry` fails.
-- **Failing test:** `test_faults.py` `LoadFaultTests.test_packet_cache_allocation_fails`
+- **Fix:** `IdCache::new` returns a `Result` and reserves with `try_reserve_exact`; `Device::new` allocates it right after the event queue, before anything is registered, and returns the error so `DriverEntry` fails.
+- **Regression test:** `test_faults.py` `LoadFaultTests.test_packet_cache_allocation_fails`
 
 ### ZF-15
-**A failed outbound pend leaves an undecided cache entry.**
+**Fixed on `fix/idle-flow-eviction`.** **A failed outbound pend left an undecided cache entry.**
 
 - **Where:** [ale_callouts.rs:267](../driver/src/ale_callouts.rs#L267) adds the connection before pending, and the error path (:272-278) leaves it. The retry then takes the "existed before the driver" branch (:201-208).
 - **What happens:** the application's retry is permitted at ALE with an info-only event instead of being pended. The packet layer still holds the data packets.
 - **Expected:** nothing cached, so the retry is pended (as the backlog path at :259-264 does on purpose).
-- **Note:** inbound (:409-422) has the same pattern, but the retry is still captured there.
-- **Failing test:** `test_faults.py` `AlePendFaultTests.test_outbound_retry_after_a_failed_pend_is_pended_again`
+- **Fix:** the outbound connection is cached only once the pend worked, right before its event is queued.
+- **Note:** inbound has the same order and is unchanged: the retry is still captured there (by a filter reset instead of a pend).
+- **Regression test:** `test_faults.py` `AlePendFaultTests.test_outbound_retry_after_a_failed_pend_is_pended_again`
 
 ### ZF-16
-**A clone failure at ALE is silent.**
+**Fixed on `fix/idle-flow-eviction`.** **A clone failure at ALE was silent.**
 
 - **Where:** [ale_callouts.rs:543-553](../driver/src/ale_callouts.rs#L543): `Injector::from_ale_callout(...).ok()` discards the error.
 - **What happens:** the connection is decided, but its first datagram or SYN payload is lost with nothing logged.
-- **Expected:** logged, like the retreat failure above it.
-- **Failing test:** `test_faults.py` `AleCaptureFaultTests.test_failed_clone_is_logged`
+- **Fix:** logged as "failed to clone packet", the packet layer's wording.
+- **Regression test:** `test_faults.py` `AleCaptureFaultTests.test_failed_clone_is_logged`
 
 ### ZF-17
-**An inject failure at shutdown is not logged.**
+**Fixed on `fix/idle-flow-eviction`.** **An inject failure at shutdown was not logged.**
 
 - **Where:** [device.rs:591](../driver/src/device.rs#L591): `_ = self.inject_blocked_packet(packet)`. Every other release path logs.
-- **Failing test:** `test_faults.py` `TeardownFaultTests.test_shutdown_release_inject_failure_is_logged`
+- **Fix:** logged as "failed to inject packet on shutdown".
+- **Regression test:** `test_faults.py` `TeardownFaultTests.test_shutdown_release_inject_failure_is_logged`
 
 ## Driver: behaviour that needs a decision
 
@@ -274,33 +278,39 @@ findings depend on:
 - **Related (`fix/idle-flow-eviction`):** the opposite case. A late answer for an outbound connect that already expired finds no packet ("Verdict invalid id") and is not cached, although the connection is still undecided, so the agent must decide it again on its next packet. Correct, but the decision is made twice. Pinned by `test_concurrency.py` `ClockRaceTests.test_late_verdicts_race_expiry` and `test_soak.py` `RegressionTests.test_unanswered_connect_goes_on`.
 
 ### ZF-19
-**Releasing a listening port ends the connections it accepted.**
+**Fixed on `fix/idle-flow-eviction`.** **Releasing a listening port ended the connections it accepted.**
 
 - **Where:** [connection_cache.rs:164](../driver/src/connection_cache.rs#L164) `end_all_on_port`, called on resource release.
 - **What happens:** a server closes its listener on 443 (a graceful restart) while accepted clients are still connected. All of them are reported ended and forgotten a minute later. On `main` their outbound packets were then dropped; on `fix/idle-flow-eviction` the next one sends each to the agent again as a new outbound flow with no pid, although the agent decided it as an inbound connection of a known process.
-- **Decide:** the release has no remote side, so the driver cannot tell the listener from a connection. Should a release end only connections not accepted on that port?
-- **Failing test:** `test_lifecycle.py` `ResourceReleaseTests.test_closing_a_listener_does_not_end_accepted_connections`
+- **Fix:** the release has no remote side, but the driver knows which connections were accepted: ALE recv-accept creates them inbound. `end_all_on_port` skips inbound TCP connections; their own endpoint closure ends them, or stale eviction (2 h 4 min) if it is missed. UDP is unchanged: the bound socket owns all its flows. A release still ends an accepted connection that was evicted and re-created at the packet layer (it is outbound then).
+- **Regression test:** `test_lifecycle.py` `ResourceReleaseTests.test_closing_a_listener_does_not_end_accepted_connections`
 
 ### ZF-20
-**A port release reports the release's pid, not the connection's.**
+**Decided on `fix/idle-flow-eviction`.** **A port release reported the release's pid, not the connection's.**
 
 - **Where:** [ale_callouts.rs:660](../driver/src/ale_callouts.rs#L660), [:679](../driver/src/ale_callouts.rs#L679) use `data.get_process_id()`. Stale eviction already reports the connection's own pid ([device.rs:521](../driver/src/device.rs#L521)).
 - **Note:** partly a sim gap. `Sim.resource_release` cannot pass a pid and sends 0 ([ZF-34](#zf-34)). On Windows the two pids usually match.
-- **Failing test:** `test_lifecycle.py` `ResourceReleaseTests.test_release_reports_the_connections_process`
+- **Decision:** the end event carries the pid of the connection's start event, as stale eviction does. Known gap, a TODO in `ale_resource_monitor`: the release's pid can differ (a socket handle duplicated or inherited into another process), and a connection the packet layer re-created after an eviction has pid 0 although the release may carry the real one.
+- **Regression test:** `test_lifecycle.py` `ResourceReleaseTests.test_release_reports_the_connections_process`
 
 ### ZF-21
-**The first inbound packet of a connection is not counted.**
+**Fixed on `fix/idle-flow-eviction`.** **The first inbound packet of a connection was not counted.**
 
 - **Where:** [packet_callouts.rs:279-289](../driver/src/packet_callouts.rs#L279). An inbound packet with no entry is passed on uncounted. ALE then pends it, and the reinjection happens at the transport layer, which the packet layer does not see.
 - **What happens:** rx counters miss one packet (for QUIC, 1200+ bytes). Outbound, the first datagram is counted.
-- **Failing test:** `test_lifecycle.py` `CounterLifeTests.test_first_inbound_packet_is_counted`
+- **Fix:** ALE recv-accept counts the packet it carries on the connection it creates (pended and loopback alike), before the connection is published. The size is the IP and transport header sizes from the metadata plus the payload. It is counted even if the agent then blocks it, like any other blocked packet.
+- **Regression test:** `test_lifecycle.py` `CounterLifeTests.test_first_inbound_packet_is_counted`
 
 ### ZF-22
-**An inbound TCP segment with a bad checksum is "repaired".**
+**Fixed on `fix/idle-flow-eviction`.** **An inbound TCP segment with a bad checksum was "repaired".**
 
 - **Where:** [packet_callouts.rs:338](../driver/src/packet_callouts.rs#L338) recalculates checksums on every held copy, inbound included.
-- **What happens:** a segment corrupted in transit is injected with a valid checksum, so the application receives corrupted data as valid. The recalculation seems to be needed only outbound, to complete offload checksums.
-- **Failing test:** `test_packet_shapes.py` `TcpShapeTests.test_inbound_corrupt_checksum_is_not_repaired`
+- **What happens:** a segment corrupted in transit is injected with a valid checksum, so the application receives corrupted data as valid. The recalculation is needed outbound, to complete offload checksums.
+- **Why not outbound only:** a received packet's checksum field can be invalid although the NIC verified its data and says so in the list's receive checksum flags (RSC merging segments, a Hyper-V switch between VMs on one host). The copy loses those flags, so dropping the recalculation inbound could stall such flows once the agent accepts them.
+- **Fix:** inbound (not loopback), `clone_packet` rewrites only the checksums the NIC verified: `ChecksumRewrite::verified` reads the `*ChecksumSucceeded` bits of `NetBufferListInfo[TcpIpChecksumNetBufferListInfo]` (`NetBufferList::receive_checksum_flags`, [wdk net_buffer.rs](../wdk/src/filter_engine/net_buffer.rs); layout from km/ndis/nblchecksum.h). A checksum not verified is left as received, and the stack checks it after the copy is injected. Outbound and loopback rewrite every checksum, as before. The sim's `packet_list` takes the flags as `rx_checksum`.
+- **To verify on a real system:** inter-VM TCP on Hyper-V and an RSC-capable NIC, with the agent deciding per packet. A miniport that delivers an invalid checksum without setting the Succeeded flag would now be dropped; tcpip would drop it without the driver too.
+- **Not covered:** the inbound redirect (`redirect_inbound_packet`) still recomputes checksums after rewriting addresses, so it would repair a corrupted segment.
+- **Regression tests:** `test_packet_shapes.py` `TcpShapeTests.test_inbound_corrupt_checksum_is_not_repaired`, `TcpShapeTests.test_inbound_verified_checksum_is_completed`
 
 ### ZF-23
 **An agent verdict of 0 (UNDECIDED) is accepted.**
@@ -343,12 +353,13 @@ findings depend on:
 ## Go library and kext_tester
 
 ### ZF-28
-**`KextFile.Close` and `Cancel` hang while a read is pending.**
+**Fixed in `kext_interface` on `fix/idle-flow-eviction`.** **`KextFile.Close` and `Cancel` hung while a read was pending.**
 
 - **Where:** [kext_file.go:135](../kext_interface/kext_file.go#L135). `runOverlapped` holds `f.mutex.RLock()` while it waits in `GetOverlappedResult`. `Cancel` ([:177](../kext_interface/kext_file.go#L177)) and `Close` ([:192](../kext_interface/kext_file.go#L192)) take `f.mutex.Lock()` before `CancelIoEx`.
 - **What happens:** `Close` blocks until an event arrives, or forever. Every later `Write` blocks behind the waiting `Lock`. nexufend only gets through because it sends Shutdown first.
-- **Failing test:** `test_go_agent.py` `LifecycleTests.test_agent_closing_its_handle_while_a_read_is_pending`
-- **Skips:** `kext_interface/kext_file_close_test.go` `TestCloseCancelsPendingRead`, `TestCancelAbortsPendingRead`
+- **Fix:** `runOverlapped` holds the read lock only while it registers the operation; `inflight` keeps the handle open until `Close` has waited for it. A request issued after `Close` marked the file closed cancels itself. `kext_tester` lets a stdin `close` finish and log before it exits.
+- **Still open (driver):** the device read cannot be cancelled. It waits inside the dispatch routine with no cancel routine (`entry::driver_read` TODO), so on Windows `Close` still waits for the next event or a Shutdown. The sim's pipe can be cancelled, so it does not show this.
+- **Regression tests:** `test_go_agent.py` `LifecycleTests.test_agent_closing_its_handle_while_a_read_is_pending`; `kext_interface/kext_file_close_test.go` `TestCloseCancelsPendingRead`, `TestCancelAbortsPendingRead`
 
 ### ZF-29
 **`RecvInfo` reads a frame with one `Read`, not `io.ReadFull`.**
@@ -371,16 +382,18 @@ findings depend on:
 - **`Compare` ignores the payload.**
 
 ### ZF-32
-**`kext_tester` answers info-only events.**
+**Fixed on `fix/idle-flow-eviction`.** **`kext_tester` answered info-only events.**
 
 - **Where:** [kext_tester/sim.go:71](../kext_tester/sim.go#L71) `handleInfo` answers every ConnectionV4/V6, including id 2^64-1, which the driver logs as "Verdict invalid id". nexufend skips them.
-- **Failing test:** `test_go_agent.py` `DefaultPolicyTests.test_default_policy_does_not_answer_info_only_events`
+- **Fix:** `handleInfo` logs an info-only event (`IsInfoOnly`) and does not answer it.
+- **Regression test:** `test_go_agent.py` `DefaultPolicyTests.test_default_policy_does_not_answer_info_only_events`
 
 ### ZF-33
-**`kext_tester` panics on connection updates.**
+**Fixed on `fix/idle-flow-eviction`.** **`kext_tester` panicked on connection updates.**
 
 - **Where:** [kext_tester/sim.go:96-97](../kext_tester/sim.go#L96). No case for ConnectionUpdateV4/V6 or ConnectionUpdateEnd; the default branch panics.
-- **Failing test:** `test_go_agent.py` `DefaultPolicyTests.test_default_policy_survives_connection_updates`
+- **Fix:** `handleInfo` logs the three update events. The default branch still panics, for an event type added later.
+- **Regression test:** `test_go_agent.py` `DefaultPolicyTests.test_default_policy_survives_connection_updates`
 
 ## Sim, tests and docs
 
@@ -390,7 +403,7 @@ findings depend on:
 - **Teardown flake.** `PipeAgent` sometimes re-raises `OSError: [Errno 22]` from writing a verdict to a pipe that has already closed ([agents.py:81](../mock/sim/python/zfsim/agents.py#L81)). Seen in `test_agent.AgentTests.test_ipv6_flow`.
 - **No handle events.** The mock never sends `IRP_MJ_CREATE`/`CLEANUP`/`CLOSE`, so the driver's handle-close path is untested.
 - **No release pid.** `Sim.resource_release` cannot pass a pid; the harness sends 0 (see [ZF-20](#zf-20)).
-- **Missing NBL fields.** The mock has no NB `DataLength` and no NBL out-of-band info (LSO, checksum offload), so the LSO TODO in `clone_packet` cannot be reached.
+- **Missing NBL fields.** The mock has no NB `DataLength` and no LSO info, so the LSO TODO in `clone_packet` cannot be reached. Of the checksum-offload info it has only the receive flags (`Sim.packet_list(rx_checksum=)`); `Sim.packet` sends none.
 - **Globals outlive an unload.** The driver's statics (the log ring) survive a `Sim` close in the same process, so a leak from one load can be freed during a later one. The leak report only counts increases (see the README).
 - **No real WFP transaction conflicts.** The mock only produces `STATUS_FWP_TXN_IN_PROGRESS` when a test arms the fault.
 - **`Sim.verdict_for` refreshes the entry.** It reads through `ConnectionCache::get_verdict`, which updates the last-accessed time, so calling it on an idle flow keeps that flow from being evicted. Stale tests must not call it before the eviction they check.

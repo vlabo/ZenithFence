@@ -1081,10 +1081,11 @@ impl Sim {
     /// IP-packet-layer classify over a chain of net buffer lists, each a list
     /// of `(bytes, data_offset)` net buffers (the bytes before the offset are
     /// headroom: inbound, the IP header the callout retreats over). Sets the
-    /// WFP IP-header-size metadata to `ip_header_size` (0: absent). Returns the
+    /// WFP IP-header-size metadata to `ip_header_size` (0: absent), and every
+    /// list's receive checksum-offload flags to `rx_checksum`. Returns the
     /// outcome and every net buffer's data offset after the callout. The body
     /// is in shapes.rs.
-    #[pyo3(signature = (nbls, direction, *, ip_header_size=0, v6=None))]
+    #[pyo3(signature = (nbls, direction, *, ip_header_size=0, v6=None, rx_checksum=0))]
     fn packet_list(
         &self,
         py: Python<'_>,
@@ -1092,10 +1093,11 @@ impl Sim {
         direction: &Bound<'_, PyAny>,
         ip_header_size: u32,
         v6: Option<bool>,
+        rx_checksum: u32,
     ) -> PyResult<(CalloutOutcome, Vec<Vec<usize>>)> {
         self.require_open()?;
         let direction = parse_direction(direction)?;
-        shapes::packet_list(py, nbls, direction, ip_header_size, v6)
+        shapes::packet_list(py, nbls, direction, ip_header_size, v6, rx_checksum)
     }
 
     // ---- Inspecting the driver ---------------------------------------------

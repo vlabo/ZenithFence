@@ -297,15 +297,17 @@ class EventParsingTests(GoAgentTestCase):
             self.expect_tuple(go, flow, at)
             header = HEADERS[(flow.is_v6, flow.protocol)]
             fields = go["fields"]
+            # ALE counts an accepted connection's first packet (here a SYN with no data): the
+            # packet layer ran before the connection existed.
+            first_rx = 1 if how == "inbound" else 0
             expected = {
                 "direction": 1 if how == "inbound" else 0,
                 "tx_packets": len(sent),
                 "tx_bytes": sum(sent) + header * len(sent),
-                "rx_packets": len(received),
-                "rx_bytes": sum(received) + header * len(received),
+                "rx_packets": len(received) + first_rx,
+                "rx_bytes": sum(received) + header * (len(received) + first_rx),
             }
-            if how != "release":
-                expected["process_id"] = pid
+            expected["process_id"] = pid  # a release reports the start event's pid too
             for key, want in expected.items():
                 self.assertEqual(fields[key], want, f"{at}: field {key}: Go parsed {fields[key]}, expected {want}")
 
@@ -821,15 +823,12 @@ class CleanEndedConnectionsTests(GoAgentTestCase):
         self.assertEqual(by_port[50100]["fields"]["process_id"], 1, "the evicted connection's own pid")
         self.assertEqual(result["active"], 0)
 
-    # ZF-07 (docs/sim-findings.md)
-    @unittest.expectedFailure
+    # ZF-07 (docs/sim-findings.md), fixed
     def test_a_connection_is_reported_ended_once(self):
-        """KNOWN ISSUE (driver, connection_cache.rs ports_clean_ended): a connection that was idle
-        past its stale window (TCP here: 2 h 4 min) and then closed is reported ended twice: once
-        by the endpoint closure and again by the next CleanEndedConnections, whose stale-eviction
-        branch does not skip connections that already ended (they are only removed silently once
-        they ended over a minute ago). nexufend then gets two ConnectEndEvents for one
-        connection."""
+        """A connection that was idle past its stale window (TCP here: 2 h 4 min) and then closed
+        is reported ended once, by the endpoint closure. The next CleanEndedConnections must not
+        evict it as stale and report it again: an ended connection is only removed silently once
+        it ended over a minute ago."""
         result = self.result
         ends = [e for e in result["events"] if e["kind"].startswith("ConnectionEnd") and e["fields"]["local_port"] == 50102]
         self.assertEqual(len(ends), 1, f"end events for the closed connection: {[e['seq'] for e in ends]}")
@@ -856,31 +855,30 @@ class LifecycleTests(GoAgentTestCase):
         self.assertTrue(errors[0]["eof"], errors[0])
         self.assertEqual(agent.records()[-1]["rec"], "exit")
 
-    # ZF-28 (docs/sim-findings.md)
-    @unittest.expectedFailure
+    # ZF-28 (docs/sim-findings.md), fixed in kext_interface
     def test_agent_closing_its_handle_while_a_read_is_pending(self):
         """An agent closing its KextFile while its read loop waits for the next event (nexufend's
         Stop when the Shutdown write failed, or its mock reopen path): Close must cancel the pending
         read ("Cancel anything still pending", kext_file.go) and return, the sim must see the
         hang-up, and the read loop must end with an error, not a parse of garbage.
 
-        KNOWN ISSUE (Go library, kext_interface/kext_file.go): Close (and Cancel) take
-        `f.mutex.Lock()` before calling CancelIoEx, but the pending Read holds `f.mutex.RLock()` in
-        runOverlapped for as long as it waits in GetOverlappedResult. Close therefore blocks until
-        an event arrives (or forever); every later Write blocks behind the waiting Lock too. Here
-        the session only ends because the sim unloads the driver. See
+        The pending Read used to hold the file's read lock while it waited, so Close (which takes
+        the write lock before cancelling) waited for the read it was meant to abort. runOverlapped
+        now holds the lock only to register the operation. The real device still cannot cancel a
+        read: it waits in the dispatch routine (entry::driver_read TODO). See
         TestCloseCancelsPendingRead in kext_interface/kext_file_close_test.go."""
         with GoAgent(hold_policy()) as agent:
             self.assertTrue(agent.sim.agent_connected)
             agent.send({"cmd": "close"}, wait=False)
             hung_up = wait_for(lambda: not agent.sim.agent_connected, timeout=3)
-            closed = agent.records() and any(r["rec"] == "stdin_done" for r in agent.records())
+            closed = wait_for(lambda: any(r["rec"] == "stdin_done" for r in agent.records()), timeout=3)
         self.assertEqual(agent.exit_code, 0, agent.output())
         errors = [r for r in agent.records() if r["rec"] == "recv_error"]
         self.assertEqual(len(errors), 1, errors)
         self.assertFalse(errors[0]["unknown_info_type"], errors[0])
+        self.assertTrue(errors[0]["closed_by_agent"], errors[0])
         self.assertEqual(errors[0]["frame"], "", "no partial frame")
-        self.assertTrue(closed, "KextFile.Close returned while a read was pending")
+        self.assertTrue(closed, "KextFile.Close did not return while a read was pending")
         self.assertTrue(hung_up, "the sim saw the agent hang up within 3 s")
 
     def test_concurrent_writers_keep_commands_whole(self):
@@ -925,13 +923,11 @@ class DefaultPolicyTests(GoAgentTestCase):
         self.assert_agent_consistent(agent)
         self.assertTrue(all(c["source"] == "policy" for c in agent.commands()))
 
-    # ZF-32 (docs/sim-findings.md)
-    @unittest.expectedFailure
+    # ZF-32 (docs/sim-findings.md), fixed
     def test_default_policy_does_not_answer_info_only_events(self):
-        """KNOWN ISSUE (kext_tester, sim.go handleInfo): the production policy answers every
-        ConnectionV4/V6, info-only ones included, so it sends a Verdict for id 2^64-1, which the
-        driver rejects ("Verdict invalid id") and logs. nexufend skips them (ApplyVerdict checks
-        infoOnlyPacketID); kext_tester should too (`info.IsInfoOnly()`)."""
+        """The production policy (kext_tester, sim.go handleInfo) does not answer an info-only
+        ConnectionV4/V6 (id 2^64-1): like nexufend (ApplyVerdict checks infoOnlyPacketID), it only
+        logs it. It used to send a Verdict the driver rejects ("Verdict invalid id")."""
         name = endpoint_name()
         with Sim() as sim:
             sim.serve(name)
@@ -952,13 +948,12 @@ class DefaultPolicyTests(GoAgentTestCase):
                     agent.kill()
                     raise
 
-    # ZF-33 (docs/sim-findings.md)
-    @unittest.expectedFailure
+    # ZF-33 (docs/sim-findings.md), fixed
     def test_default_policy_survives_connection_updates(self):
-        """KNOWN ISSUE (kext_tester, sim.go handleInfo): the production policy has no case for
-        ConnectionUpdateV4/V6 or ConnectionUpdateEnd and panics in its default branch ("unexpected
-        kext_interface.Info"), so any GetConnectionsUpdate (a script's `sim.send`, or a second
-        agent tool) kills kext_tester. nexufend handles all three."""
+        """The production policy (kext_tester, sim.go handleInfo) logs ConnectionUpdateV4/V6 and
+        ConnectionUpdateEnd, so a GetConnectionsUpdate (a script's `sim.send`, or a second agent
+        tool) does not kill it. It used to panic in its default branch ("unexpected
+        kext_interface.Info")."""
         name = endpoint_name()
         with Sim() as sim:
             sim.serve(name)

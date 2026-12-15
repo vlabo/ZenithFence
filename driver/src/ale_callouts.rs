@@ -1,4 +1,3 @@
-
 use crate::connection::{Connection, ConnectionV4, ConnectionV6, Direction, Key, Verdict};
 use crate::device::{Device, Packet};
 
@@ -248,7 +247,7 @@ fn ale_layer_auth_outbound(mut data: CalloutData, ale_data: AleLayerData) {
                 key,
                 ale_data.process_id
             );
-            add_connection(device, &key, &ale_data, None);
+            add_connection(device, &key, &ale_data, None, None);
             if let Some(info) =
                 id_cache::build_info_only(&key, ale_data.process_id, ale_data.direction)
             {
@@ -266,11 +265,14 @@ fn ale_layer_auth_outbound(mut data: CalloutData, ale_data: AleLayerData) {
                 data.action_block();
                 return;
             }
-            // The connection goes into the cache before user space hears about it: the verdict
-            // can arrive as soon as the event is queued, and it is stored on the cached connection.
-            add_connection(device, &key, &ale_data, None);
             match save_packet_outbound(device, &mut data, &ale_data) {
                 Ok(packet) => {
+                    // The connection goes into the cache before user space hears about it: the
+                    // verdict can arrive as soon as the event is queued, and it is stored on the
+                    // cached connection. Only once the pend worked: a connect that could not be
+                    // pended is blocked without caching (like the backlog above), so a retry is
+                    // pended again instead of taken for a connection that predates the driver.
+                    add_connection(device, &key, &ale_data, None, None);
                     device.queue_packet(key, packet, ale_data.process_id, ale_data.direction, true)
                 }
                 Err(err) => {
@@ -384,7 +386,10 @@ fn ale_layer_auth_inbound(mut data: CalloutData, ale_data: AleLayerData) {
                 key,
                 ale_data.process_id
             );
-            add_connection(device, &key, &ale_data, Some(Verdict::Accept));
+            // The inbound packet layer ran before this layer and found no entry, so it passed this
+            // packet uncounted. Count it on the new connection.
+            let first_rx = inbound_packet_size(&data, &ale_data);
+            add_connection(device, &key, &ale_data, Some(Verdict::Accept), Some(first_rx));
 
             if let Some(info) =
                 id_cache::build_info_only(&key, ale_data.process_id, ale_data.direction)
@@ -412,7 +417,11 @@ fn ale_layer_auth_inbound(mut data: CalloutData, ale_data: AleLayerData) {
         // The connection goes into the cache before user space hears about it: the verdict can
         // arrive as soon as the event is queued, and it is stored on the cached connection.
         crate::dbg!("adding connection: {} PID: {}", key, ale_data.process_id);
-        add_connection(device, &key, &ale_data, None);
+        // The packet layer passed this packet uncounted (no entry yet), and its reinjection after
+        // the verdict happens at the transport layer, which the packet layer does not see. Count
+        // it here, once.
+        let first_rx = inbound_packet_size(&data, &ale_data);
+        add_connection(device, &key, &ale_data, None, Some(first_rx));
 
         let can_pend_connection = !ale_data.reauthorize;
         match save_packet_inbound(device, &mut data, &ale_data, can_pend_connection) {
@@ -429,11 +438,22 @@ fn ale_layer_auth_inbound(mut data: CalloutData, ale_data: AleLayerData) {
     }
 }
 
-fn add_connection(device: &Device, key: &Key, ale_data: &AleLayerData, verdict: Option<Verdict>) {
+/// `first_rx`: the size of an inbound packet the connection received before it existed (the packet
+/// this ALE classify carries), counted before the connection is published.
+fn add_connection(
+    device: &Device,
+    key: &Key,
+    ale_data: &AleLayerData,
+    verdict: Option<Verdict>,
+    first_rx: Option<u64>,
+) {
     if ale_data.is_ipv6 {
         if let Ok(conn) = ConnectionV6::from_key(key, ale_data.process_id, ale_data.direction) {
             if let Some(verdict) = verdict {
                 conn.set_verdict(verdict);
+            }
+            if let Some(bytes) = first_rx {
+                conn.update_bandwidth_data(bytes, Direction::Inbound);
             }
             device.connection_cache.add_v6(conn);
         } else {
@@ -443,6 +463,9 @@ fn add_connection(device: &Device, key: &Key, ale_data: &AleLayerData, verdict: 
         if let Ok(conn) = ConnectionV4::from_key(key, ale_data.process_id, ale_data.direction) {
             if let Some(verdict) = verdict {
                 conn.set_verdict(verdict);
+            }
+            if let Some(bytes) = first_rx {
+                conn.update_bandwidth_data(bytes, Direction::Inbound);
             }
             device.connection_cache.add_v4(conn);
         } else {
@@ -493,6 +516,36 @@ fn save_packet_inbound(
     }
 }
 
+/// The IP header size of the packet an inbound ALE classify carries. The IP header is not a fixed
+/// size: IPv4 may carry options and IPv6 a chain of extension headers. WFP reports the real size in
+/// the ip header size metadata field; fall back to the fixed length only when the field is absent,
+/// and ignore values smaller than it as malformed (same handling as the inbound packet layer).
+fn inbound_ip_header_size(callout_data: &CalloutData, ale_data: &AleLayerData) -> u32 {
+    let fixed_ip_header_len = if ale_data.is_ipv6 {
+        IPV6_HEADER_LEN as u32
+    } else {
+        IPV4_HEADER_LEN as u32
+    };
+    match callout_data.get_ip_header_size() {
+        Some(size) if size >= fixed_ip_header_len => size,
+        _ => fixed_ip_header_len,
+    }
+}
+
+/// The whole IP packet an inbound ALE classify carries, as the inbound packet layer would count
+/// it. At this layer the net buffer starts at the transport payload, so the header sizes are added
+/// from the metadata. A missing transport header size only makes the byte count short.
+fn inbound_packet_size(callout_data: &CalloutData, ale_data: &AleLayerData) -> u64 {
+    let nbl = NetBufferList::new(callout_data.get_layer_data() as _);
+    let Some(nb) = nbl.iter_net_buffers().next() else {
+        return 0;
+    };
+    let transport_header_size = callout_data.get_transport_header_size().unwrap_or(0);
+    inbound_ip_header_size(callout_data, ale_data) as u64
+        + transport_header_size as u64
+        + nb.get_data_length() as u64
+}
+
 fn create_packet_list(
     device: &Device,
     callout_data: &mut CalloutData,
@@ -513,19 +566,7 @@ fn create_packet_list(
         // transport and IP headers so the whole packet can be cloned and reinjected. The net
         // buffer will auto advance after it loses scope.
         //
-        // The IP header is not a fixed size: IPv4 may carry options and IPv6 a chain of extension
-        // headers. WFP reports the real size in the ip header size metadata field; fall back to
-        // the fixed length only when the field is absent, and ignore values smaller than it as
-        // malformed (same handling as the inbound packet layer).
-        let fixed_ip_header_len = if ale_data.is_ipv6 {
-            IPV6_HEADER_LEN as u32
-        } else {
-            IPV4_HEADER_LEN as u32
-        };
-        let ip_header_size = match callout_data.get_ip_header_size() {
-            Some(size) if size >= fixed_ip_header_len => size,
-            _ => fixed_ip_header_len,
-        };
+        let ip_header_size = inbound_ip_header_size(callout_data, ale_data);
         // Unlike the IP header, the transport header has no safe fallback size (TCP may carry
         // options), and retreating by a wrong amount would clone a shifted packet.
         let Some(transport_header_size) = callout_data.get_transport_header_size() else {
@@ -556,6 +597,7 @@ fn create_packet_list(
         ale_data.interface_index,
         ale_data.sub_interface_index,
     )
+    .inspect_err(|err| crate::err!("failed to clone packet: {}", err))
     .ok()
 }
 
@@ -618,6 +660,11 @@ pub fn endpoint_closure_v6(data: CalloutData) {
     }
 }
 
+/// A port was released (or its assignment discarded): every connection on it ends. Each end event
+/// carries the pid of the connection's start event, the one the agent knows it by.
+// TODO: known issue (ZF-20). The connection's pid can differ from the pid of the release (a socket
+// handle duplicated or inherited into another process), and is 0 for a connection the packet layer
+// re-created after an eviction, though the release may carry the real one.
 pub fn ale_resource_monitor(data: CalloutData) {
     let Some(device) = crate::entry::get_device() else {
         return;
@@ -638,7 +685,7 @@ pub fn ale_resource_monitor(data: CalloutData) {
                     data.get_value_u16(Fields::IpLocalPort as usize),
                 ),
                 |conn| {
-                    let _ = device.event_queue.push(conn.end_info(process_id));
+                    let _ = device.event_queue.push(conn.end_info(conn.get_process_id()));
                 },
             );
         }
@@ -657,7 +704,7 @@ pub fn ale_resource_monitor(data: CalloutData) {
                     data.get_value_u16(Fields::IpLocalPort as usize),
                 ),
                 |conn| {
-                    let _ = device.event_queue.push(conn.end_info(process_id));
+                    let _ = device.event_queue.push(conn.end_info(conn.get_process_id()));
                 },
             );
         }
@@ -676,7 +723,7 @@ pub fn ale_resource_monitor(data: CalloutData) {
                     data.get_value_u16(Fields::IpLocalPort as usize),
                 ),
                 |conn| {
-                    let _ = device.event_queue.push(conn.end_info(process_id));
+                    let _ = device.event_queue.push(conn.end_info(conn.get_process_id()));
                 },
             );
         }
@@ -695,7 +742,7 @@ pub fn ale_resource_monitor(data: CalloutData) {
                     data.get_value_u16(Fields::IpLocalPort as usize),
                 ),
                 |conn| {
-                    let _ = device.event_queue.push(conn.end_info(process_id));
+                    let _ = device.event_queue.push(conn.end_info(conn.get_process_id()));
                 },
             );
         }

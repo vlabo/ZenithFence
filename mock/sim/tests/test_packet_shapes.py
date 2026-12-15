@@ -79,6 +79,13 @@ LOCAL6, REMOTE6 = "2001:db8::5", "2606:4700::1111"
 
 _ports = itertools.count(20000)
 
+# The receive checksum-offload flags of a net buffer list (NDIS_TCP_IP_CHECKSUM_NET_BUFFER_LIST_INFO,
+# km/ndis/nblchecksum.h): what the NIC checked of a received packet. `Sim.packet_list(rx_checksum=)`.
+RX_TCP_FAILED = 1 << 0
+RX_TCP_SUCCEEDED = 1 << 3
+RX_UDP_SUCCEEDED = 1 << 4
+RX_IP_SUCCEEDED = 1 << 5
+
 
 def is_packet_event(event) -> bool:
     """An event asking the agent about a held packet (not an info-only one)."""
@@ -158,7 +165,7 @@ class Shapes:
     # ---- classify ---------------------------------------------------------------------
 
     def classify(self, packets, direction: str, *, ip_header_size: int | None = None, headroom: bytes = b"",
-                 v6: bool | None = None):
+                 v6: bool | None = None, rx_checksum: int = 0):
         """Runs the packet layer over `packets`: one packet, a list of packets (one net buffer list
         carrying them all), or a list of such lists (a chain of net buffer lists). Inbound, every
         net buffer starts at its transport header and the metadata carries the IP header size of
@@ -176,7 +183,9 @@ class Shapes:
         chain = [[net_buffer(p, direction, headroom=headroom) for p in nbl] for nbl in nbls]
         if v6 is None:
             v6 = first[0] >> 4 == 6
-        outcome, offsets = self.sim.packet_list(chain, direction, ip_header_size=ip_header_size, v6=v6)
+        outcome, offsets = self.sim.packet_list(
+            chain, direction, ip_header_size=ip_header_size, v6=v6, rx_checksum=rx_checksum
+        )
         before = [[offset for _, offset in nbl] for nbl in chain]
         self.t.assertEqual(
             offsets, before, "the callout must leave every net buffer's data offset where WFP put it"
@@ -687,7 +696,9 @@ class NetBufferChainTests(unittest.TestCase):
             injected = wait_injected(s.sim, 3, settle=0.1)
             self.assertEqual([(i.inbound, i.data) for i in injected], [(True, p) for p in packets])
             end = s.end(flow)
-            self.assertEqual((end.rx_packets, end.rx_bytes), (3, sum(map(len, packets))))
+            # Plus the accepted SYN, counted at ALE.
+            syn = build(flow, "inbound", b"")
+            self.assertEqual((end.rx_packets, end.rx_bytes), (4, len(syn) + sum(map(len, packets))))
 
     def test_chain_of_lists_of_several_packets(self):
         """Two lists of two packets each, IPv4 and IPv6, both directions: all four packets are
@@ -950,25 +961,40 @@ class TcpShapeTests(unittest.TestCase):
             packet = ipv4(src, dst, TCP, tcp(src, dst, sport, dport, body, checksum=seed))
             HeaderFieldTests.assert_checksum_rewrite(self, s, packet, "outbound", flow, 36, TCP)
 
-    # ZF-22 (docs/sim-findings.md)
-    @unittest.expectedFailure
+    # ZF-22 (docs/sim-findings.md), fixed
     def test_inbound_corrupt_checksum_is_not_repaired(self):
-        """QUESTIONABLE (integrity): an inbound segment whose TCP checksum is wrong -- corrupted on
-        the way, which the checksum exists to catch. Unanswered it would be dropped by tcpip.sys.
-        Held and accepted, the driver's copy goes through `recalc_header_checksums`, which writes a
-        fresh checksum over the corrupted bytes, so the receive injection delivers corrupted data
-        to the application as valid. Inbound there is no offload seed to complete; the checksum
-        should be left as it came (recalculate outbound only)."""
+        """An inbound segment whose TCP checksum is wrong -- corrupted on the way, which the
+        checksum exists to catch. Unanswered it would be dropped by tcpip.sys. The NIC did not
+        verify it (no flags) or found it bad: the driver's copy keeps the checksum as it came, so
+        the stack drops the injected copy too instead of delivering corrupted data as valid. (It
+        used to be recalculated, inbound as outbound.)"""
+        for note, flags in [("not checked", 0), ("failed", RX_TCP_FAILED | RX_IP_SUCCEEDED)]:
+            with self.subTest(note), loaded(self) as s:
+                flow = s.flow("tcp")
+                s.establish(flow, direction="inbound")
+                src, dst, sport, dport = ends(flow, "inbound")
+                good = tcp(src, dst, sport, dport, b"payload as sent")
+                bad_checksum = (int.from_bytes(good[16:18], "big") ^ 0x5A5A) or 1
+                packet = ipv4(
+                    src, dst, TCP, tcp(src, dst, sport, dport, b"payload as sent", checksum=bad_checksum)
+                )
+                s.expect_held(packet, "inbound", flow, note=f"corrupt TCP checksum, {note}", rx_checksum=flags)
+
+    def test_inbound_verified_checksum_is_completed(self):
+        """An inbound segment whose checksum field is not valid although the NIC verified its data
+        and says so (RSC merging segments, a Hyper-V switch between VMs on one host leaving the
+        checksum unfilled). The copy loses the receive flags, so the driver writes the checksums
+        the NIC verified; otherwise the stack would drop the injected copy."""
         with loaded(self) as s:
             flow = s.flow("tcp")
             s.establish(flow, direction="inbound")
             src, dst, sport, dport = ends(flow, "inbound")
-            good = tcp(src, dst, sport, dport, b"payload as sent")
-            bad_checksum = (int.from_bytes(good[16:18], "big") ^ 0x5A5A) or 1
-            packet = ipv4(
-                src, dst, TCP, tcp(src, dst, sport, dport, b"payload as sent", checksum=bad_checksum)
+            body = b"coalesced"
+            seed = ~transport_checksum(src, dst, TCP, b"", 20 + len(body)) & 0xFFFF
+            packet = ipv4(src, dst, TCP, tcp(src, dst, sport, dport, body, checksum=seed))
+            HeaderFieldTests.assert_checksum_rewrite(
+                self, s, packet, "inbound", flow, 36, TCP, rx_checksum=RX_TCP_SUCCEEDED | RX_IP_SUCCEEDED
             )
-            s.expect_held(packet, "inbound", flow, note="corrupt TCP checksum")
 
 
 # ==== UDP and IP header fields ================================================================
@@ -978,10 +1004,10 @@ class HeaderFieldTests(unittest.TestCase):
     """Header fields that disagree with the buffer or carry edge values: a zero UDP checksum, a UDP
     or IPv4 length that disagrees with the packet, TTL / hop limit 0."""
 
-    def assert_checksum_rewrite(self, s, packet, direction, flow, at, protocol):
+    def assert_checksum_rewrite(self, s, packet, direction, flow, at, protocol, **classify_args):
         """`packet` is held; the agent's copy and the injected copy are the same bytes and differ
         from `packet` at most in the checksum at offset `at`, which (for `protocol`) is valid."""
-        self.assertTrue(s.classify(packet, direction).absorb, "the packet must be held")
+        self.assertTrue(s.classify(packet, direction, **classify_args).absorb, "the packet must be held")
         event = wait_event(s.sim, is_packet_event)
         self.assertIsNotNone(event, "the agent was not asked")
         self.assertEqual(event.flow, flow, "keyed to the wrong flow")
@@ -997,9 +1023,10 @@ class HeaderFieldTests(unittest.TestCase):
 
     def test_udp_zero_checksum(self):
         """IPv4 UDP with checksum 0 ("none", RFC 768: some DNS servers, tunnels, games). Held and
-        keyed; the copy the driver keeps (`clone_packet`) gets a valid checksum filled in by
-        `recalc_header_checksums`, which any receiver accepts -- an intended rewrite. The agent is
-        shown that copy, so it sees what will be injected."""
+        keyed. Outbound the copy the driver keeps (`clone_packet`) gets a valid checksum filled in
+        by `recalc_header_checksums`, which any receiver accepts -- an intended rewrite; the agent
+        is shown that copy, so it sees what will be injected. Inbound, not verified by the NIC, the
+        copy is left as it came: 0 is valid for IPv4 UDP."""
         with loaded(self) as s:
             for direction in ("outbound", "inbound"):
                 with self.subTest(direction=direction):
@@ -1007,7 +1034,10 @@ class HeaderFieldTests(unittest.TestCase):
                     s.establish(flow, direction=direction)
                     src, dst, sport, dport = ends(flow, direction)
                     packet = ipv4(src, dst, UDP, udp(src, dst, sport, dport, b"no checksum", checksum=0))
-                    self.assert_checksum_rewrite(s, packet, direction, flow, 26, UDP)
+                    if direction == "outbound":
+                        self.assert_checksum_rewrite(s, packet, direction, flow, 26, UDP)
+                    else:
+                        s.expect_held(packet, direction, flow, note="UDP checksum 0")
 
     def test_udp_length_field_disagrees(self):
         """A UDP length field shorter than the datagram (trailing bytes) or longer (truncated): the

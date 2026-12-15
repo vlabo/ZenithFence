@@ -9,7 +9,8 @@ use crate::connection::{Connection, ConnectionV4, ConnectionV6, Direction, Key, 
 use crate::connection_cache::ConnectionCache;
 use crate::device::{Device, Packet};
 use crate::packet_util::{
-    get_key_from_nb_v4, get_key_from_nb_v6, is_local_loopback, recalc_header_checksums, Redirect,
+    get_key_from_nb_v4, get_key_from_nb_v6, is_local_loopback, recalc_header_checksums,
+    ChecksumRewrite, Redirect,
 };
 use crate::{err, warn};
 
@@ -157,6 +158,8 @@ struct InjectCtx {
     interface_index: u32,
     sub_interface_index: u32,
     compartment_id: i32,
+    /// The receive checksum-offload flags of the net buffer list being walked.
+    rx_checksum: u32,
 }
 
 // ip_packet_layer generic function handling all packet callouts
@@ -192,12 +195,13 @@ fn ip_packet_layer<T: IpVersion>(
         return;
     }
 
-    let ctx = InjectCtx {
+    let mut ctx = InjectCtx {
         direction,
         ipv6: T::IS_IPV6,
         interface_index,
         sub_interface_index,
         compartment_id,
+        rx_checksum: 0,
     };
     let ip_header_size = data.get_ip_header_size();
 
@@ -220,6 +224,7 @@ fn ip_packet_layer<T: IpVersion>(
     let mut absorbing = false;
 
     for nbl in NetBufferListIter::new(data.get_layer_data() as _) {
+        ctx.rx_checksum = nbl.receive_checksum_flags();
         for mut nb in nbl.iter_net_buffers() {
             let action = match retreat_to_ip_header::<T>(&mut nb, direction, ip_header_size) {
                 Ok(()) => net_buffer_action::<T>(device, &nb, &ctx),
@@ -332,16 +337,7 @@ fn net_buffer_action<T: IpVersion>(device: &Device, nb: &NetBuffer, ctx: &Inject
                 }
                 Verdict::RedirectNameServer | Verdict::RedirectTunnel => {
                     if let Some(redirect_info) = redirect_info {
-                        match clone_packet(
-                            device,
-                            nb,
-                            direction,
-                            ctx.ipv6,
-                            key.is_loopback(),
-                            ctx.interface_index,
-                            ctx.sub_interface_index,
-                            ctx.compartment_id,
-                        ) {
+                        match clone_packet(device, nb, ctx, key.is_loopback()) {
                             Ok(mut packet) => {
                                 let _ = packet.redirect(redirect_info);
                                 if let Err(err) = device.inject_permitted_packet(packet) {
@@ -394,16 +390,7 @@ fn net_buffer_action<T: IpVersion>(device: &Device, nb: &NetBuffer, ctx: &Inject
         return NbAction::Absorb;
     }
 
-    match clone_packet(
-        device,
-        nb,
-        direction,
-        ctx.ipv6,
-        key.is_loopback(),
-        ctx.interface_index,
-        ctx.sub_interface_index,
-        ctx.compartment_id,
-    ) {
+    match clone_packet(device, nb, ctx, key.is_loopback()) {
         // Send to Userspace
         Ok(packet) => device.queue_packet(key, packet, process_id, direction, false),
         Err(err) => err!("failed to clone packet: {}", err),
@@ -416,16 +403,7 @@ fn net_buffer_action<T: IpVersion>(device: &Device, nb: &NetBuffer, ctx: &Inject
 fn inject_copy(device: &Device, nb: &NetBuffer, ctx: &InjectCtx) {
     // A later fragment has no key; take loopback from its IP header.
     let loopback = is_local_loopback(nb, ctx.ipv6, ctx.direction);
-    match clone_packet(
-        device,
-        nb,
-        ctx.direction,
-        ctx.ipv6,
-        loopback,
-        ctx.interface_index,
-        ctx.sub_interface_index,
-        ctx.compartment_id,
-    ) {
+    match clone_packet(device, nb, ctx, loopback) {
         Ok(packet) => {
             if let Err(err) = device.inject_permitted_packet(packet) {
                 err!("failed to inject packet: {}", err);
@@ -438,12 +416,8 @@ fn inject_copy(device: &Device, nb: &NetBuffer, ctx: &InjectCtx) {
 fn clone_packet(
     device: &Device,
     nb: &NetBuffer,
-    direction: Direction,
-    ipv6: bool,
+    ctx: &InjectCtx,
     loopback: bool,
-    interface_index: u32,
-    sub_interface_index: u32,
-    compartment_id: i32,
 ) -> Result<Packet, String> {
     // TODO: Large send (LSO). An outbound TCP packet can be up to 64 KB, left for the NIC to split
     // as the TcpLargeSendNetBufferListInfo of the original NBL says. The copy does not carry that
@@ -451,22 +425,24 @@ fn clone_packet(
     // pseudo-header seed. Copy the info, and seed instead of recompute for LSO packets. Needs
     // testing on a real NIC with LSO enabled.
     let mut clone = nb.clone_as_nbl(&device.network_allocator)?;
-    let inbound = match direction {
-        Direction::Outbound => false,
-        Direction::Inbound => true,
+    let (inbound, rewrite) = match ctx.direction {
+        Direction::Outbound => (false, ChecksumRewrite::ALL),
+        // Injected as a send; it never crossed a wire.
+        Direction::Inbound if loopback => (true, ChecksumRewrite::ALL),
+        Direction::Inbound => (true, ChecksumRewrite::verified(ctx.rx_checksum)),
     };
     if let Some(data) = clone.get_data_mut() {
-        recalc_header_checksums(data, ipv6);
+        recalc_header_checksums(data, ctx.ipv6, rewrite);
     }
     Ok(Packet::PacketLayer(
         clone,
         InjectInfo {
-            ipv6,
+            ipv6: ctx.ipv6,
             inbound,
             loopback,
-            interface_index,
-            sub_interface_index,
-            compartment_id,
+            interface_index: ctx.interface_index,
+            sub_interface_index: ctx.sub_interface_index,
+            compartment_id: ctx.compartment_id,
         },
     ))
 }

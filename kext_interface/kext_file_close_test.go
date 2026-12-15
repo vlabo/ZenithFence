@@ -83,30 +83,22 @@ func TestCloseCancelsPendingRead(t *testing.T) {
 			t.Errorf("Close: %v", err)
 		}
 	case <-time.After(2 * time.Second):
-		// While Close waits, a write from another goroutine (nexufend's command worker) waits
-		// behind it too.
-		wrote := make(chan error, 1)
-		go func() { wrote <- SendGetLogsCommand(file) }()
-		writeBlocked := false
-		select {
-		case <-wrote:
-		case <-time.After(500 * time.Millisecond):
-			writeBlocked = true
-		}
-		// Unblock everything before skipping: the server hanging up completes the read, which
-		// releases the read lock Close is waiting for.
+		// Unblock everything before failing: the server hanging up completes the read.
 		procDisconnectNamedPipe.Call(uintptr(server))
 		<-read
 		<-closed
-		if writeBlocked {
-			<-wrote
+		t.Fatal("Close waited for the pending read")
+	}
+	// A write after Close fails at once instead of waiting.
+	wrote := make(chan error, 1)
+	go func() { wrote <- SendGetLogsCommand(file) }()
+	select {
+	case err := <-wrote:
+		if err == nil {
+			t.Error("a write after Close succeeded")
 		}
-		t.Skipf("KNOWN ISSUE (kext_file.go): Close takes f.mutex.Lock() before CancelIoEx, but the "+
-			"pending Read holds f.mutex.RLock() in runOverlapped while it waits in GetOverlappedResult, "+
-			"so Close blocks until the read completes on its own (an event arrives or the driver goes "+
-			"away). A Write started meanwhile blocked as well: %v. Cancel has the same problem. "+
-			"nexufend's Stop only gets through because its Shutdown command makes the driver end the "+
-			"read first.", writeBlocked)
+	case <-time.After(2 * time.Second):
+		t.Error("a write after Close waited")
 	}
 	select {
 	case err := <-read:
@@ -132,8 +124,7 @@ func TestCancelAbortsPendingRead(t *testing.T) {
 		procDisconnectNamedPipe.Call(uintptr(server))
 		<-read
 		<-cancelled
-		t.Skip("KNOWN ISSUE (kext_file.go): Cancel takes f.mutex.Lock() while the pending Read holds " +
-			"f.mutex.RLock(), so it waits for the read it is meant to abort (see TestCloseCancelsPendingRead).")
+		t.Fatal("Cancel waited for the pending read")
 	}
 	select {
 	case err := <-read:

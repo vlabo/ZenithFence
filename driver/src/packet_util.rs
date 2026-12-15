@@ -215,18 +215,51 @@ pub fn redirect_inbound_packet(
     }
 }
 
-pub fn recalc_header_checksums(packet: &mut [u8], ipv6: bool) {
+/// Which checksums `recalc_header_checksums` writes.
+#[derive(Clone, Copy)]
+pub struct ChecksumRewrite {
+    pub ip: bool,
+    pub tcp: bool,
+    pub udp: bool,
+}
+
+impl ChecksumRewrite {
+    /// Every checksum. An outbound packet's are often left to the NIC (checksum offload), and its
+    /// copy does not carry the offload info; a loopback packet never crossed a wire.
+    pub const ALL: Self = Self {
+        ip: true,
+        tcp: true,
+        udp: true,
+    };
+
+    /// Only those the miniport verified (`flags`: `rx_checksum`). A received packet's checksum
+    /// field can be invalid although its data was verified (RSC, a Hyper-V switch), and its copy
+    /// does not carry the receive flags. A checksum not verified is left as received, so the stack
+    /// checks it after the copy is injected: a segment corrupted in transit is not "repaired".
+    pub fn verified(flags: u32) -> Self {
+        use wdk::filter_engine::net_buffer::rx_checksum::{
+            IP_SUCCEEDED, TCP_SUCCEEDED, UDP_SUCCEEDED,
+        };
+        Self {
+            ip: flags & IP_SUCCEEDED != 0,
+            tcp: flags & TCP_SUCCEEDED != 0,
+            udp: flags & UDP_SUCCEEDED != 0,
+        }
+    }
+}
+
+pub fn recalc_header_checksums(packet: &mut [u8], ipv6: bool, which: ChecksumRewrite) {
     if ipv6 {
         if let Ok(mut ip_packet) = Ipv6Packet::new_checked(packet) {
             let src_addr = ip_packet.src_addr();
             let dst_addr = ip_packet.dst_addr();
-            if ip_packet.next_header() == IpProtocol::Udp {
+            if which.udp && ip_packet.next_header() == IpProtocol::Udp {
                 if let Ok(mut udp_packet) = UdpPacket::new_checked(ip_packet.payload_mut()) {
                     udp_packet
                         .fill_checksum(&IpAddress::Ipv6(src_addr), &IpAddress::Ipv6(dst_addr));
                 }
             }
-            if ip_packet.next_header() == IpProtocol::Tcp {
+            if which.tcp && ip_packet.next_header() == IpProtocol::Tcp {
                 if let Ok(mut tcp_packet) = TcpPacket::new_checked(ip_packet.payload_mut()) {
                     tcp_packet
                         .fill_checksum(&IpAddress::Ipv6(src_addr), &IpAddress::Ipv6(dst_addr));
@@ -235,7 +268,9 @@ pub fn recalc_header_checksums(packet: &mut [u8], ipv6: bool) {
         }
     } else {
         if let Ok(mut ip_packet) = Ipv4Packet::new_checked(packet) {
-            ip_packet.fill_checksum();
+            if which.ip {
+                ip_packet.fill_checksum();
+            }
             // A fragment carries only a piece of the transport segment: the first one a
             // checksum that covers the whole segment, the later ones no transport header
             // at all. Leave the transport bytes alone. Fragmentation happens after
@@ -245,13 +280,13 @@ pub fn recalc_header_checksums(packet: &mut [u8], ipv6: bool) {
             }
             let src_addr = ip_packet.src_addr();
             let dst_addr = ip_packet.dst_addr();
-            if ip_packet.next_header() == IpProtocol::Udp {
+            if which.udp && ip_packet.next_header() == IpProtocol::Udp {
                 if let Ok(mut udp_packet) = UdpPacket::new_checked(ip_packet.payload_mut()) {
                     udp_packet
                         .fill_checksum(&IpAddress::Ipv4(src_addr), &IpAddress::Ipv4(dst_addr));
                 }
             }
-            if ip_packet.next_header() == IpProtocol::Tcp {
+            if which.tcp && ip_packet.next_header() == IpProtocol::Tcp {
                 if let Ok(mut tcp_packet) = TcpPacket::new_checked(ip_packet.payload_mut()) {
                     tcp_packet
                         .fill_checksum(&IpAddress::Ipv4(src_addr), &IpAddress::Ipv4(dst_addr));

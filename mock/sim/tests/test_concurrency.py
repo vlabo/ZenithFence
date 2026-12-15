@@ -691,19 +691,14 @@ class TeardownRaceTests(unittest.TestCase):
             )
             self.assertEqual(sim.active_conn_count, 0, "the releases must have ended every connection")
 
-    # ZF-06 (docs/sim-findings.md)
-    @unittest.expectedFailure  # FINDING: endpoint closure reports an already-ended connection again
+    # ZF-06 (docs/sim-findings.md), fixed
     def test_resource_release_and_endpoint_close_end_a_connection_once(self):
         """A socket closes: WFP calls endpoint closure for its connection and resource release
         for its port, in either order, possibly on two CPUs at once. The agent must hear exactly
-        one connection_end per connection: two make it account the connection twice.
-        `end_all_on_port` skips connections that have ended, but `end_connection`
-        (connection_cache.rs, endpoint closure) does not check `has_ended` and sends another end
-        event for a connection the release already ended; run concurrently, both can also see it
-        active. Checked for release-then-close, close-then-release and the two racing.
-
-        Classification: questionable behaviour needing a decision (duplicate end events). Remove
-        the expectedFailure once endpoint closure ends a connection only once."""
+        one connection_end per connection: two make it account the connection twice. Ending is
+        a compare-exchange on the end time (`Connection::end`), so only the signal that ended the
+        connection reports it, even when both run at once. Checked for release-then-close,
+        close-then-release and the two racing."""
         recorder = Recorder(lambda event: Verdict.PERMANENT_ACCEPT)
         duplicates = Counter()
         with attached(recorder) as (sim, _agent):
@@ -1437,20 +1432,14 @@ class ClockRaceTests(unittest.TestCase):
         self.assertEqual(r["busy_left"], r["count"], f"busy connections were evicted: {r}")
         self.assertEqual(r["busy_ends"], 0, r)
 
-    # ZF-11 (docs/sim-findings.md)
-    @unittest.expectedFailure  # FINDING: a split event's payload is torn when its packet expires mid-read
+    # ZF-11 (docs/sim-findings.md), fixed
     def test_event_cut_by_a_read_keeps_a_consistent_payload(self):
-        """See `scenario_split_event_after_expiry`. Expected: every event's payload is either the
-        packet as it was pended or, for a packet that expired before its event was read, all
-        zeros (event.rs: "if the packet is no longer there (it expired), the payload is sent as
-        zeros"). Observed: the event that was cut in two arrives with the start of the real
-        payload followed by zeros, a packet that never existed, and the agent cannot tell.
-        device.rs `write_event` / `PendingEvent` keep the event, not its bytes, and
-        `Event::write` re-reads the payload from the packet cache for the rest.
-
-        Classification: driver bug (low severity: diagnostic payload only; needs an agent stalled
-        past the verdict timeout, or a shutdown / verdict that takes the packet mid-event).
-        Remove the expectedFailure once a split event keeps its payload."""
+        """See `scenario_split_event_after_expiry`. Every event's payload is either the packet as
+        it was pended or, for a packet that expired before its event was read, all zeros
+        (event.rs: "if the packet is no longer there (it expired), the payload is sent as zeros").
+        The event cut in two used to arrive with the start of the real payload followed by zeros,
+        because the rest was serialized again from the packet cache. device.rs `write_event` now
+        copies the payload of a cut event, and `PendingEvent` keeps the copy for the rest."""
         r = run_isolated("scenario_split_event_after_expiry")
         self.assertEqual(r["events"], 48, f"every pended packet's event must arrive: {r}")
         self.assertEqual(r["kinds"].get("torn", 0), 0, f"payloads were part real, part zeros: {r}")
@@ -2072,23 +2061,18 @@ class PipeRaceTests(unittest.TestCase):
             pended = Counter(bytes(e.payload) for e in copies)
             self.assertEqual(injected, pended, "the injected packets are not the ones the agent accepted")
 
-    # ZF-12 (docs/sim-findings.md)
-    @unittest.expectedFailure  # FINDING: logger::flush loses lines that are being added concurrently
+    # ZF-12 (docs/sim-findings.md), fixed
     def test_log_lines_survive_concurrent_flushes(self):
         """Callouts and commands log on any thread (`logger::add_line` reserves a slot with a
         fetch_add, then stores the line) while GetLogs flushes on another (`logger::flush` swaps
-        the slots out up to the end index, then moves the start index past them). Here the agent
-        writes bogus verdicts (each logs "Verdict invalid id") while the script flushes as fast as
-        it can. Every logged line must be delivered exactly once.
+        the slots reserved since the last flush out). Here the agent writes bogus verdicts (each
+        logs "Verdict invalid id") while the script flushes as fast as it can. Every logged line
+        must be delivered exactly once.
 
-        Observed: about 1-3 % of the lines never arrive (the pipe delivered every command and the
-        event queue dropped nothing, both checked). driver/src/logger.rs: when `flush` runs
-        between an `add_line`'s `END_INDEX.fetch_add` and its `swap` into the slot (the line's
-        Box is allocated in between), `flush` finds the slot still empty, moves START_INDEX past
-        it, and the line stored a moment later is never flushed (it is freed when the ring comes
-        round, or delivered out of order by a later flush). Classification: driver bug, low
-        severity (diagnostic log lines only, no memory safety issue). Remove the expectedFailure
-        once a flush cannot skip a reserved slot."""
+        About 1-3 % of the lines used to be lost: a `flush` that ran between an `add_line`'s
+        reservation and its store moved the start index past the still empty slot, and no later
+        flush scanned it. `flush` now keeps its start index at a slot it found still empty, and
+        only one flush runs at a time, so a line stored late goes out with the next flush."""
         bogus_per_event = 3
         counter = iter(range(1, 10**9))
 

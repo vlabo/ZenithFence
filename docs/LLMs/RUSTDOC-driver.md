@@ -74,12 +74,16 @@ fn ale_layer_auth_outbound(mut data: CalloutData, ale_data: AleLayerData);
 fn ale_layer_auth_inbound(mut data: CalloutData, ale_data: AleLayerData);
 ```
 
+`first_rx`: the size of an inbound packet the connection received before it existed (the packet
+this ALE classify carries), counted before the connection is published.
+
 ```rust
 fn add_connection(
     device: &Device,
     key: &Key,
     ale_data: &AleLayerData,
     verdict: Option<Verdict>,
+    first_rx: Option<u64>,
 );
 ```
 
@@ -100,6 +104,23 @@ fn save_packet_inbound(
 ) -> Result<Packet, alloc::string::String>;
 ```
 
+The IP header size of the packet an inbound ALE classify carries. The IP header is not a fixed
+size: IPv4 may carry options and IPv6 a chain of extension headers. WFP reports the real size in
+the ip header size metadata field; fall back to the fixed length only when the field is absent,
+and ignore values smaller than it as malformed (same handling as the inbound packet layer).
+
+```rust
+fn inbound_ip_header_size(callout_data: &CalloutData, ale_data: &AleLayerData) -> u32;
+```
+
+The whole IP packet an inbound ALE classify carries, as the inbound packet layer would count
+it. At this layer the net buffer starts at the transport payload, so the header sizes are added
+from the metadata. A missing transport header size only makes the byte count short.
+
+```rust
+fn inbound_packet_size(callout_data: &CalloutData, ale_data: &AleLayerData) -> u64;
+```
+
 ```rust
 fn create_packet_list(
     device: &Device,
@@ -115,6 +136,9 @@ pub fn endpoint_closure_v4(data: CalloutData);
 ```rust
 pub fn endpoint_closure_v6(data: CalloutData);
 ```
+
+A port was released (or its assignment discarded): every connection on it ends. Each end event
+carries the pid of the connection's start event, the one the agent knows it by.
 
 ```rust
 pub fn ale_resource_monitor(data: CalloutData);
@@ -309,8 +333,10 @@ pub trait Connection {
     /// Returns the direction of the connection.
     fn get_direction(&self) -> Direction;
     fn get_process_id(&self) -> u64;
-    /// Ends the connection.
-    fn end(&self, timestamp: u64);
+    /// Ends the connection at `timestamp`, unless it has already ended. Returns true only for the
+    /// call that ended it, so its end is reported once whatever signals arrive (endpoint closure,
+    /// port release, both, on any CPU) and the first end time is kept.
+    fn end(&self, timestamp: u64) -> bool;
     /// Returns true if the connection has ended.
     fn has_ended(&self) -> bool;
     /// Returns the timestamp when the connection ended.
@@ -559,9 +585,11 @@ impl ConnectionCache {
     pub fn new() -> Result<Self, String>;
     pub fn add_v4(&self, new: ConnectionV4);
     pub fn add_v6(&self, new: ConnectionV6);
-    /// Marks the connection matching `key` as ended and runs `f` on it.
+    /// Marks the connection matching `key` as ended and runs `f` on it, unless it had
+    /// already ended (then None: its end was reported then).
     pub fn end_v4<R>(&self, key: Key, f: impl FnOnce(&ConnectionV4) -> R) -> Option<R>;
-    /// Marks the connection matching `key` as ended and runs `f` on it.
+    /// Marks the connection matching `key` as ended and runs `f` on it, unless it had
+    /// already ended (then None: its end was reported then).
     pub fn end_v6<R>(&self, key: Key, f: impl FnOnce(&ConnectionV6) -> R) -> Option<R>;
     /// Marks every active connection on the port as ended and runs `f` on each, holding the
     /// port's lock shared.
@@ -832,9 +860,17 @@ impl Device {
     /// verdict (`resolve_unanswered`). Packet-layer copies are left waiting. PASSIVE_LEVEL only.
     fn expire_unanswered_packets(&self);
     /// Cleanup is called just before drop.
-    /// Serializes `event` into the read buffer, leaving out its first `sent` bytes (an earlier
-    /// read sent them). What does not fit is kept for the next read.
-    fn write_event(&self, read_request: &mut ReadRequest, event: Event, sent: usize);
+    /// Serializes `event` into the read buffer. What does not fit is kept for the next read.
+    fn write_event(&self, read_request: &mut ReadRequest, event: Event);
+    /// Serializes `event` with `payload` into the read buffer, leaving out its first `sent` bytes
+    /// (an earlier read sent them). What does not fit is kept for the next read.
+    fn write_rest(
+        &self,
+        read_request: &mut ReadRequest,
+        event: Event,
+        payload: Vec<u8>,
+        sent: usize,
+    );
     /// Called when handle. Read is called from user-space.
     pub fn read(&self, read_request: &mut ReadRequest);
     pub fn write(&self, write_request: &mut WriteRequest);
@@ -843,7 +879,7 @@ impl Device {
     ///
     /// Reachable from the shutdown command (write) and from the unload path,
     /// and safe to call more than once: the one-time part runs once, the rest runs on every call
-    /// so anything that raced in afterwards is still resolved.
+    /// so anything that raced in afterwards is still resolved and a failed step is retried.
     pub fn shutdown(&self);
     /// Completes every operation still held in the packet cache. A pended ALE operation keeps its
     /// IRP alive inside the callout: if the driver unloads while one is still outstanding, that
@@ -1019,9 +1055,15 @@ pub enum Event {
 impl Event {
     /// The size of the serialized event.
     pub fn serialized_size(&self) -> usize;
+    /// The packet whose payload a packet event carries, and the payload's length. Other kinds
+    /// carry none.
+    pub fn payload_of(&self) -> (u64, usize);
     /// Serializes the event into `writer`. A packet event takes its payload from `packet_cache`;
     /// if the packet is no longer there (it expired), the payload is sent as zeros.
     pub fn write(&self, writer: &mut Writer, packet_cache: &IdCache);
+    /// Serializes the event into `sink`, a packet event with `payload` (sent as zeros if it is not
+    /// the announced length). Other kinds ignore `payload`.
+    pub fn write_with_payload(&self, sink: &mut impl Sink, payload: &[u8]);
 }
 ```
 
@@ -1147,7 +1189,9 @@ pub struct IdCache {
 
 ```rust
 impl IdCache {
-    pub fn new() -> Self;
+    /// Allocates the whole entry array now, so a push does not allocate it. Fails if the pool has
+    /// no room for it, so the load fails instead of the allocation panicking.
+    pub fn new() -> Result<Self, String>;
     /// Whether the cache holds `MAX_PENDING_PACKETS`, so no more packets should be captured.
     pub fn is_full(&self) -> bool;
     /// Adds a packet awaiting a verdict. Returns its id and the event that tells user space about
@@ -1163,6 +1207,9 @@ impl IdCache {
     /// Runs `f` on the payload of the packet `id`, holding the cache shared. `f` gets an empty
     /// payload when the packet is no longer cached, or there never was one.
     pub fn with_payload<R>(&self, id: u64, f: impl FnOnce(&[u8]) -> R) -> R;
+    /// A copy of the payload of the packet `id`, which must be `len` bytes long. Empty if the
+    /// packet is no longer cached or there is no memory for the copy.
+    pub fn copy_payload(&self, id: u64, len: usize) -> Vec<u8>;
     pub fn get_entries_count(&self) -> usize;
     /// Ids of the packets currently waiting for a verdict, oldest first.
     pub fn pending_ids(&self) -> Vec<u64>;
@@ -1181,12 +1228,6 @@ impl IdCache {
     pub fn get_expired_count(&self) -> usize;
     pub fn pop_all(&self) -> VecDeque<Entry<(Key, Packet)>>;
 }
-```
-
-### Trait implementations
-
-```rust
-impl Default for IdCache
 ```
 
 ### Functions
@@ -1262,16 +1303,30 @@ pub const MAX_LOG_LINE_SIZE: usize = 150;
 const SIZE_OF_LOG_LINE_BUFFER: usize = 1024;
 ```
 
+The ring of undelivered lines. A slot owns its line while its pointer is non-null; whoever swaps
+the pointer out (`flush`, or an `add_line` that wraps onto the slot) frees or delivers it.
+
 ```rust
 static LOG_LINES: [AtomicPtr<Info>; SIZE_OF_LOG_LINE_BUFFER] = ...;
 ```
+
+The oldest slot that may hold a line no flush has taken yet.
 
 ```rust
 static START_INDEX: AtomicUsize = AtomicUsize::new(0);
 ```
 
+The next slot to reserve (mod `SIZE_OF_LOG_LINE_BUFFER`).
+
 ```rust
 static END_INDEX: AtomicUsize = AtomicUsize::new(0);
+```
+
+Set while a flush runs. One at a time, so an empty slot a flush finds can only be one still
+being stored, not one another flush just took.
+
+```rust
+static FLUSHING: AtomicBool = AtomicBool::new(false);
 ```
 
 ### Macros
@@ -1305,6 +1360,9 @@ macro_rules! info { /* ... */ }
 ```rust
 pub fn add_line(log_line: Info);
 ```
+
+Takes the lines added since the last flush, oldest first. Empty if another flush is running:
+the lines go out with that one.
 
 ```rust
 pub fn flush() -> Vec<Info>;
@@ -1366,6 +1424,8 @@ struct InjectCtx {
     interface_index: u32,
     sub_interface_index: u32,
     compartment_id: i32,
+    /// The receive checksum-offload flags of the net buffer list being walked.
+    rx_checksum: u32,
 }
 ```
 
@@ -1444,12 +1504,8 @@ fn inject_copy(device: &Device, nb: &NetBuffer, ctx: &InjectCtx);
 fn clone_packet(
     device: &Device,
     nb: &NetBuffer,
-    direction: Direction,
-    ipv6: bool,
+    ctx: &InjectCtx,
     loopback: bool,
-    interface_index: u32,
-    sub_interface_index: u32,
-    compartment_id: i32,
 ) -> Result<Packet, String>;
 ```
 
@@ -1524,6 +1580,36 @@ pub trait Redirect {
 }
 ```
 
+#### `ChecksumRewrite`
+
+Which checksums `recalc_header_checksums` writes.
+
+```rust
+#[derive(Clone, Copy)]
+pub struct ChecksumRewrite {
+    pub ip: bool,
+    pub tcp: bool,
+    pub udp: bool,
+}
+```
+
+```rust
+impl ChecksumRewrite {
+    /// Every checksum. An outbound packet's are often left to the NIC (checksum offload), and its
+    /// copy does not carry the offload info; a loopback packet never crossed a wire.
+    pub const ALL: Self = Self {
+        ip: true,
+        tcp: true,
+        udp: true,
+    };
+    /// Only those the miniport verified (`flags`: `rx_checksum`). A received packet's checksum
+    /// field can be invalid although its data was verified (RSC, a Hyper-V switch), and its copy
+    /// does not carry the receive flags. A checksum not verified is left as received, so the stack
+    /// checks it after the copy is injected: a segment corrupted in transit is not "repaired".
+    pub fn verified(flags: u32) -> Self;
+}
+```
+
 ### Trait implementations
 
 ```rust
@@ -1573,7 +1659,7 @@ pub fn redirect_inbound_packet(
 ```
 
 ```rust
-pub fn recalc_header_checksums(packet: &mut [u8], ipv6: bool);
+pub fn recalc_header_checksums(packet: &mut [u8], ipv6: bool, which: ChecksumRewrite);
 ```
 
 Whether the packet's local address (its source outbound, its destination inbound)
@@ -1655,24 +1741,26 @@ pub fn get_key_from_nb_v6(
 
 #### `PendingEvent`
 
-The event that did not fit in the last read, and how many of its serialized bytes were already
-sent. The next read sends the rest first, so user space receives every event whole and in
-order. The event is kept as it is, not serialized: the rest is serialized again from it.
+The event that did not fit in the last read, a copy of its payload, and how many of its
+serialized bytes were already sent. The next read sends the rest first, so user space receives
+every event whole and in order. The rest is serialized again from the event and the copy, so it
+carries the same payload even if the packet has left the cache since (verdict, expiry).
 That holds for one reader at a time. Concurrent reads are memory safe (each method is a single
 critical section) but two threads reading one byte stream each get pieces of it, as with any
 stream.
 
 ```rust
-pub struct PendingEvent(Mutex<Option<(Event, usize)>>);
+pub struct PendingEvent(Mutex<Option<(Event, Vec<u8>, usize)>>);
 ```
 
 ```rust
 impl PendingEvent {
     pub const fn new() -> Self;
-    /// Takes the pending event, with the number of its bytes already sent.
-    pub fn take(&self) -> Option<(Event, usize)>;
-    /// Keeps `event`, of which the first `sent` bytes were already sent, for the next read.
-    pub fn stash(&self, event: Event, sent: usize);
+    /// Takes the pending event, with its payload and the number of its bytes already sent.
+    pub fn take(&self) -> Option<(Event, Vec<u8>, usize)>;
+    /// Keeps `event` with its `payload`, of which the first `sent` bytes were already sent, for
+    /// the next read.
+    pub fn stash(&self, event: Event, payload: Vec<u8>, sent: usize);
 }
 ```
 

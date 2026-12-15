@@ -106,6 +106,13 @@ func (f *KextFile) deviceIOControl(code uint32, inData []byte, outData []byte) e
 	return err
 }
 
+// isClosing reports whether Close has started.
+func (f *KextFile) isClosing() bool {
+	f.mutex.RLock()
+	defer f.mutex.RUnlock()
+	return f.closed
+}
+
 // isClosed checks if the file is closed or has an invalid handle.
 func (f *KextFile) isClosed() bool {
 	return f.closed || f.handle == winInvalidHandleValue
@@ -132,10 +139,13 @@ func (f *KextFile) endIO() {
 // operation is cancelled (via Cancel or Close) it returns once the kernel has
 // released the buffer, with err == ERROR_OPERATION_ABORTED.
 func (f *KextFile) runOverlapped(issue func(handle windows.Handle, overlapped *windows.Overlapped, done *uint32) error) (uint32, error) {
+	// The lock only covers registering the operation. Held across the wait, it
+	// would make Close and Cancel (which take the write lock) wait for the very
+	// read they are meant to abort, and every later Write would queue behind
+	// them. inflight keeps the handle open: Close waits for it before CloseHandle.
 	f.mutex.RLock()
-	defer f.mutex.RUnlock()
-
 	handle, ok := f.beginIO()
+	f.mutex.RUnlock()
 	if !ok {
 		return 0, errFileClosed
 	}
@@ -153,6 +163,12 @@ func (f *KextFile) runOverlapped(issue func(handle windows.Handle, overlapped *w
 
 	err = issue(handle, overlapped, &done)
 	if errors.Is(err, windows.ERROR_IO_PENDING) {
+		// Close may have run its CancelIoEx between beginIO and issue, when there
+		// was nothing to cancel yet. Close marks the file closed before it
+		// cancels, so either this sees it or Close's CancelIoEx sees this request.
+		if f.isClosing() {
+			_ = windows.CancelIoEx(handle, overlapped)
+		}
 		// The driver kept the request pending. Block until it finishes, which
 		// also happens when the request is cancelled. Waiting here guarantees
 		// the kernel is done with the buffer/overlapped before we return.

@@ -1,7 +1,7 @@
 use core::mem;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use alloc::{collections::VecDeque, vec::Vec};
+use alloc::{collections::VecDeque, string::String, vec::Vec};
 use protocol::info::{ConnectionInfoV4, ConnectionInfoV6};
 use smoltcp::wire::{IpAddress, IpProtocol};
 use wdk::rw_spin_lock::Mutex;
@@ -39,12 +39,21 @@ pub struct IdCache {
 }
 
 impl IdCache {
-    pub fn new() -> Self {
-        Self {
-            values: Mutex::new(VecDeque::with_capacity(MAX_PENDING_PACKETS)),
+    /// Allocates the whole entry array now, so a push does not allocate it. Fails if the pool has
+    /// no room for it, so the load fails instead of the allocation panicking.
+    pub fn new() -> Result<Self, String> {
+        let mut values = VecDeque::new();
+        if values.try_reserve_exact(MAX_PENDING_PACKETS).is_err() {
+            return Err(alloc::format!(
+                "failed to allocate a packet cache of {} entries",
+                MAX_PENDING_PACKETS
+            ));
+        }
+        Ok(Self {
+            values: Mutex::new(values),
             next_id: AtomicU64::new(1), // 0 is invalid id
             expired: AtomicUsize::new(0),
-        }
+        })
     }
 
     /// Whether the cache holds `MAX_PENDING_PACKETS`, so no more packets should be captured.
@@ -110,6 +119,26 @@ impl IdCache {
         f(payload.unwrap_or(&[]))
     }
 
+    /// A copy of the payload of the packet `id`, which must be `len` bytes long. Empty if the
+    /// packet is no longer cached or there is no memory for the copy.
+    pub fn copy_payload(&self, id: u64, len: usize) -> Vec<u8> {
+        let mut copy = Vec::new();
+        if len == 0 {
+            return copy;
+        }
+        // Allocated before the cache's lock is taken.
+        if copy.try_reserve_exact(len).is_err() {
+            crate::err!("no memory to copy a payload of {} bytes", len);
+            return copy;
+        }
+        self.with_payload(id, |payload| {
+            if payload.len() == len {
+                copy.extend_from_slice(payload);
+            }
+        });
+        copy
+    }
+
     #[allow(dead_code)]
     pub fn get_entries_count(&self) -> usize {
         let values = self.values.read_lock();
@@ -165,12 +194,6 @@ impl IdCache {
         mem::swap(&mut *values, &mut new_values);
 
         return new_values;
-    }
-}
-
-impl Default for IdCache {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

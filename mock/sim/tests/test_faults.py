@@ -286,14 +286,12 @@ class LoadFaultTests(FaultTest):
         faults.clear_faults()
         self.assert_next_load_works()
 
-    # ZF-14 (docs/sim-findings.md)
-    @unittest.expectedFailure
+    # ZF-14 (docs/sim-findings.md), fixed
     def test_packet_cache_allocation_fails(self):
-        """ISSUE (driver bug, low): the packet cache preallocates MAX_PENDING_PACKETS entries (about
-        3.5 MB, id_cache.rs:44 `VecDeque::with_capacity`) with an infallible allocation, so a refused
-        allocation at load is a panic (a bugcheck in the kernel) instead of a failed load like the
-        connection cache's (connection_cache.rs:33 checks for null). Nonpaged pool can run short at
-        boot. Expected: DriverEntry fails cleanly, the Sim raises, and the process survives."""
+        """The packet cache preallocates MAX_PENDING_PACKETS entries (about 3.75 MiB) with
+        `try_reserve_exact` (`IdCache::new`), so a refused allocation at load fails DriverEntry
+        cleanly, like the connection cache's, instead of panicking (a bugcheck in the kernel):
+        the Sim raises, and the process survives."""
         result = run_isolated("""
             faults.fail("alloc_large")
             try:
@@ -365,17 +363,12 @@ class AlePendFaultTests(FaultTest):
                     )
                     self.assert_still_works(sim, port=59000 + port)
 
-    # ZF-15 (docs/sim-findings.md)
-    @unittest.expectedFailure
+    # ZF-15 (docs/sim-findings.md), fixed
     def test_outbound_retry_after_a_failed_pend_is_pended_again(self):
-        """ISSUE (driver bug, low): ale_callouts.rs:267 caches the connection (UNDECIDED) before
-        pending it, and the error path (:272-274) leaves it there. The application's retry then finds
-        an UNDECIDED connection and takes the "existed before the driver" branch (:201): it is
-        PERMITTED at ALE with an info-only event instead of being pended for a verdict (the packet
-        layer still holds its data packets, so traffic is not let out unseen, but the connect itself
-        is no longer held). The backlog path right above (:261-264) fails closed *without caching*
-        so that "a retry is classified afresh"; a failed pend should do the same. Expected: nothing
-        cached, and the retry pends with a real packet id."""
+        """A connect whose pend fails is blocked without caching, like the backlog path, so the
+        application's retry is classified afresh and pended with a real packet id. (The connection
+        used to be cached UNDECIDED before the pend, so the retry took the "existed before the
+        driver" branch: permitted at ALE with an info-only event.)"""
         with attached(holding) as (sim, _agent):
             flow = Flow("udp", "10.0.0.5", 50010, "93.184.215.14", 53)
             sim.fail("pend_operation")
@@ -522,16 +515,15 @@ class AleCaptureFaultTests(FaultTest):
             lines = driver_logs(sim)
             self.assertTrue(logged(lines, "failed to retreat net buffer"), f"not logged:\n{log_text(lines)}")
 
-    # ZF-16 (docs/sim-findings.md)
-    @unittest.expectedFailure
+    # ZF-16 (docs/sim-findings.md), fixed
     def test_failed_clone_is_logged(self):
-        """ISSUE (driver bug, low: a silent failure): create_packet_list ends with
-        `Injector::from_ale_callout(...).ok()` (ale_callouts.rs:543-553), discarding the clone's
-        error. The connection is pended without its packet and, once allowed, its first datagram
-        (UDP) or SYN payload is silently lost: nothing in the log says why. Expected: the error is
-        logged like the retreat failure right above it."""
+        """A failed clone in create_packet_list is logged, like the retreat failure right above
+        it. The connection is pended without its packet, and once allowed its first datagram (UDP)
+        or SYN payload is lost; the log says why. (It used to end with `.ok()`, discarding the
+        error.)"""
         with attached(answer_with(Verdict.ACCEPT)) as (sim, _agent):
             for name in ("outbound clone", "inbound clone"):
+                faults.clear_faults()
                 kind, op, flow = self.CASES[name]
                 self.run_case(sim, kind, op, flow)
                 wait_verdict(sim, flow)
@@ -1105,17 +1097,13 @@ class TeardownFaultTests(FaultTest):
             (report["filters_left"], report["callouts_left"]), (0, 0), "the unload left registrations"
         )
 
-    # ZF-13 (docs/sim-findings.md)
-    @unittest.expectedFailure
+    # ZF-13 (docs/sim-findings.md), fixed
     def test_callouts_stay_registered_while_their_filters_do(self):
-        """ISSUE (driver bug, medium-low): when removing the filters fails, Device::shutdown
-        (device.rs:545-561) still unregisters every callout, leaving filters whose action is an
-        unregistered callout. The filters are added without FWPM_FILTER_FLAG_PERMIT_IF_CALLOUT_
-        UNREGISTERED (wdk/src/filter_engine/ffi.rs:196), so WFP treats them as BLOCK: all traffic on
-        the 12 layers is blocked from the Shutdown command until the driver unloads (the dynamic
-        session's filters vanish then), and the second shutdown() from the unload never retries the
-        filter removal (it is in the one-time part). Expected: no filter is left pointing at an
-        unregistered callout (keep the callouts while their filters remain, or retry the removal)."""
+        """When removing the filters fails, Device::shutdown keeps the callouts: the filters are
+        added without FWPM_FILTER_FLAG_PERMIT_IF_CALLOUT_UNREGISTERED, so a filter whose callout is
+        gone would block all traffic on its layer. With the shutdown started the callouts permit
+        everything and pend nothing. The unload's shutdown() retries the filter removal, then
+        removes the callouts."""
         with attached(holding) as (sim, _agent):
             sim.fail("unregister_filters")
             self.shutdown(sim)
@@ -1200,13 +1188,10 @@ class TeardownFaultTests(FaultTest):
             self.assertEqual(sim.verdict_for(flow), Verdict.PERMANENT_BLOCK)
             self.assertEqual(sim.drain_injected(), [])
 
-    # ZF-17 (docs/sim-findings.md)
-    @unittest.expectedFailure
+    # ZF-17 (docs/sim-findings.md), fixed
     def test_shutdown_release_inject_failure_is_logged(self):
-        """ISSUE (questionable, low): complete_pending_packets discards the inject error
-        (`_ = self.inject_blocked_packet(packet)`, device.rs:591), unlike every other release path,
-        so a packet lost at teardown leaves no trace (in a debug build the log would reach DbgPrint).
-        Expected: logged."""
+        """complete_pending_packets logs a failed inject, like every other release path, so a
+        packet lost at teardown leaves a trace (it used to discard the error)."""
         with attached(holding) as (sim, _agent):
             self.held(sim)
             sim.fail("inject_transport")

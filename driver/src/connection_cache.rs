@@ -172,21 +172,27 @@ fn add_connection<T: Connection>(tcp: &PortArray<T>, udp: &PortArray<T>, new: T)
     });
 }
 
-// Marks the connection matching `key` as ended and runs `f` on it.
+// Marks the connection matching `key` as ended and runs `f` on it, unless it had already ended
+// (then None).
 fn end_connection<T: Connection, R>(
     tcp: &PortArray<T>,
     udp: &PortArray<T>,
     key: &Key,
     f: impl FnOnce(&T) -> R,
 ) -> Option<R> {
-    with_exact(tcp, udp, key, |conn| {
-        conn.end(wdk::utils::get_monotonic_ms());
-        f(conn)
-    })
+    // An already ended connection's end was reported when it ended.
+    let now = wdk::utils::get_monotonic_ms();
+    with_exact(tcp, udp, key, |conn| conn.end(now).then(|| f(conn))).flatten()
 }
 
 // Marks every active connection on the given (protocol, port) as ended and
 // runs `f` on each, holding the port's lock shared.
+//
+// The port belongs to the socket that bound it, so its release ends that socket's connections: an
+// outbound TCP connection, and every UDP flow (a UDP socket serves all its peers, inbound ones
+// included). An accepted TCP connection (inbound) shares the listener's port without binding it
+// and outlives the listener, so the listener closing does not end it: its own endpoint closure
+// does, or, if that is missed, stale eviction.
 fn end_all_on_port<T: Connection>(
     tcp: &PortArray<T>,
     udp: &PortArray<T>,
@@ -197,11 +203,12 @@ fn end_all_on_port<T: Connection>(
     let Some(port) = get_port(tcp, udp, protocol, local_port) else {
         return;
     };
+    let is_tcp = matches!(protocol, IpProtocol::Tcp);
     let now = wdk::utils::get_monotonic_ms();
     port.read(|entries| {
         for conn in entries.iter().map(|entry| &*entry.conn) {
-            if !conn.has_ended() {
-                conn.end(now);
+            let accepted = is_tcp && matches!(conn.get_direction(), Direction::Inbound);
+            if !accepted && conn.end(now) {
                 f(conn);
             }
         }
@@ -249,7 +256,9 @@ fn ports_clean_ended<T: Connection>(
                     if conn.has_ended() && conn.get_end_time() < ended_cutoff {
                         return false;
                     }
-                    if evicted < MAX_STALE_EVICTIONS
+                    // An ended connection is left to the rule above: its end was reported already.
+                    if !conn.has_ended()
+                        && evicted < MAX_STALE_EVICTIONS
                         && conn.get_last_accessed_time() < stale_cutoff
                     {
                         on_stale(conn);
@@ -291,12 +300,14 @@ impl ConnectionCache {
         add_connection(&self.tcp_v6, &self.udp_v6, new);
     }
 
-    /// Marks the connection matching `key` as ended and runs `f` on it.
+    /// Marks the connection matching `key` as ended and runs `f` on it, unless it had
+    /// already ended (then None: its end was reported then).
     pub fn end_v4<R>(&self, key: Key, f: impl FnOnce(&ConnectionV4) -> R) -> Option<R> {
         end_connection(&self.tcp_v4, &self.udp_v4, &key, f)
     }
 
-    /// Marks the connection matching `key` as ended and runs `f` on it.
+    /// Marks the connection matching `key` as ended and runs `f` on it, unless it had
+    /// already ended (then None: its end was reported then).
     pub fn end_v6<R>(&self, key: Key, f: impl FnOnce(&ConnectionV6) -> R) -> Option<R> {
         end_connection(&self.tcp_v6, &self.udp_v6, &key, f)
     }

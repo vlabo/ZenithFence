@@ -861,14 +861,11 @@ class TeardownLeakTests(LeakTestCase):
 
 
 class LogRingLeakTests(LeakTestCase):
-    # Driver bug (logger ring race), see driver/src/logger.rs: `add_line` takes its slot with
-    # `END_INDEX.fetch_add` (line 16), allocates the line, and only then stores it (line 18). A
-    # `flush` running in between reads END_INDEX past that slot, swaps null out of it (line 35) and
-    # moves START_INDEX past it (line 42); the line is then stored in a slot no later flush scans,
-    # including the final one in `Device::drop` (device.rs:790). It is never delivered and, unless
-    # the ring wraps over it, never freed: a pool leak at unload (Driver Verifier: 0xC4 / 0x62).
-    # ZF-12 (docs/sim-findings.md)
-    @unittest.expectedFailure
+    # The logger ring race (driver/src/logger.rs): a `flush` that ran between an `add_line`'s
+    # reservation and its store used to move past the slot, so the line was never delivered and,
+    # unless the ring wrapped over it, never freed (a pool leak at unload). `flush` now keeps its
+    # start index at a slot it found still empty, one flush at a time.
+    # ZF-12 (docs/sim-findings.md), fixed
     def test_log_lines_logged_while_flushing_are_freed(self):
         """In a process of its own (the log ring is a static, it outlives a `Sim` in this process):
         the test sends commands the driver rejects with an error line (an unknown command type), as

@@ -422,11 +422,13 @@ class Sim:
         *,
         ip_header_size: int = 0,
         v6: bool | None = None,
+        rx_checksum: int = 0,
     ) -> tuple[CalloutOutcome, list[list[int]]]:
         """IP-packet-layer classify over a chain of net buffer lists, each a list
         of `(bytes, data_offset)` net buffers; the bytes before the offset are
         headroom (inbound: the IP header the callout retreats over). Sets the
-        WFP IP-header-size metadata to `ip_header_size` (0: absent). The family
+        WFP IP-header-size metadata to `ip_header_size` (0: absent), and every
+        list's receive checksum-offload flags (NDIS) to `rx_checksum`. The family
         is `v6`, or the version nibble of the first buffer's first byte. Returns
         the outcome and every net buffer's data offset after the callout."""
 

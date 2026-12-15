@@ -1,6 +1,7 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use alloc::string::String;
+use alloc::vec::Vec;
 use num_traits::FromPrimitive;
 use protocol::{
     command::CommandType,
@@ -107,8 +108,9 @@ impl Device {
     /// Initialize all members of the device. Memory is handled by windows.
     /// Make sure everything is initialized here.
     pub fn new(driver: &Driver) -> Result<Self, String> {
-        // Allocated first: it is the largest allocation, and nothing is registered yet to undo.
+        // The large preallocations come first, while nothing is registered yet to undo.
         let event_queue = IOQueue::new(MAX_EVENTS)?;
+        let packet_cache = IdCache::new()?;
 
         let mut filter_engine =
             match FilterEngine::new(driver, 0xf19f6eef_9031_4339_b90a_613da727ee29) {
@@ -128,7 +130,7 @@ impl Device {
             filter_engine: FilterEngineCell::new(filter_engine),
             pending_event: PendingEvent::new(),
             event_queue,
-            packet_cache: IdCache::new(),
+            packet_cache,
             connection_cache: ConnectionCache::new()?,
             injector: Injector::new(),
             network_allocator: NetworkAllocator::new(),
@@ -231,13 +233,36 @@ impl Device {
     /// Cleanup is called just before drop.
     // pub fn cleanup(&mut self) {}
 
-    /// Serializes `event` into the read buffer, leaving out its first `sent` bytes (an earlier
-    /// read sent them). What does not fit is kept for the next read.
-    fn write_event(&self, read_request: &mut ReadRequest, event: Event, sent: usize) {
+    /// Serializes `event` into the read buffer. What does not fit is kept for the next read.
+    fn write_event(&self, read_request: &mut ReadRequest, event: Event) {
+        if event.serialized_size() <= read_request.free_space() {
+            read_request.write_with(|buffer| {
+                let mut writer = Writer::new(buffer, 0);
+                event.write(&mut writer, &self.packet_cache);
+                writer.written()
+            });
+            return;
+        }
+        // The event is cut. Its payload is copied now, so the rest, sent by a later read, carries
+        // the same payload even if the packet leaves the cache in between.
+        let (id, len) = event.payload_of();
+        let payload = self.packet_cache.copy_payload(id, len);
+        self.write_rest(read_request, event, payload, 0);
+    }
+
+    /// Serializes `event` with `payload` into the read buffer, leaving out its first `sent` bytes
+    /// (an earlier read sent them). What does not fit is kept for the next read.
+    fn write_rest(
+        &self,
+        read_request: &mut ReadRequest,
+        event: Event,
+        payload: Vec<u8>,
+        sent: usize,
+    ) {
         let free_space = read_request.free_space();
         let written = read_request.write_with(|buffer| {
             let mut writer = Writer::new(buffer, sent);
-            event.write(&mut writer, &self.packet_cache);
+            event.write_with_payload(&mut writer, &payload);
             writer.written()
         });
 
@@ -255,20 +280,20 @@ impl Device {
             );
             return;
         }
-        self.pending_event.stash(event, sent);
+        self.pending_event.stash(event, payload, sent);
     }
 
     /// Called when handle. Read is called from user-space.
     // TODO: Waits on this thread until an event arrives; see the TODO at `entry::driver_read`.
     pub fn read(&self, read_request: &mut ReadRequest) {
         // The rest of an event that did not fit in the previous read goes first.
-        if let Some((event, sent)) = self.pending_event.take() {
-            self.write_event(read_request, event, sent);
+        if let Some((event, payload, sent)) = self.pending_event.take() {
+            self.write_rest(read_request, event, payload, sent);
         } else {
             // Noting left from before. Wait for next commands.
             match self.event_queue.wait_and_pop() {
                 Ok(event) => {
-                    self.write_event(read_request, event, 0);
+                    self.write_event(read_request, event);
                 }
                 Err(ioqueue::Status::Timeout) => {
                     // Timeout. This will only trigger if pop function is called with timeout.
@@ -288,7 +313,7 @@ impl Device {
         while read_request.free_space() > 5 {
             match self.event_queue.pop() {
                 Ok(event) => {
-                    self.write_event(read_request, event, 0);
+                    self.write_event(read_request, event);
                 }
                 Err(_) => {
                     break;
@@ -552,25 +577,41 @@ impl Device {
     ///
     /// Reachable from the shutdown command (write) and from the unload path,
     /// and safe to call more than once: the one-time part runs once, the rest runs on every call
-    /// so anything that raced in afterwards is still resolved.
+    /// so anything that raced in afterwards is still resolved and a failed step is retried.
     pub fn shutdown(&self) {
-        if !self.shutdown_started.swap(true, Ordering::SeqCst) {
+        let first_call = !self.shutdown_started.swap(true, Ordering::SeqCst);
+        if first_call {
             // Stop expiring packets first: from here on the teardown resolves them all.
             self.maintenance.stop();
+        }
 
-            // Remove the filters before anything else. Once they are gone no new classify call can
-            // reach the callouts, so no new connection can be pended while the teardown runs. The
-            // flag set above covers the classify calls that are already in flight.
-            if let Err(err) = self.filter_engine.with(|fe| fe.unregister_filters()) {
+        // Remove the filters before anything else. Once they are gone no new classify call can
+        // reach the callouts, so no new connection can be pended while the teardown runs. The
+        // flag set above covers the classify calls that are already in flight. Runs on every call:
+        // a no-op once the filters are gone, a retry (from the unload) if an earlier attempt failed.
+        let filters_removed = match self.filter_engine.with(|fe| fe.unregister_filters()) {
+            Ok(()) => true,
+            Err(err) => {
                 err!("failed to unregister filters on shutdown: {}", err);
+                false
             }
+        };
 
+        if first_call {
             // End blocking operations from the queue. This will end pending read requests.
             self.event_queue.rundown();
         }
 
         // Resolve all pending packets. This is important for proper driver unload.
         self.complete_pending_packets();
+
+        // A filter whose callout is unregistered blocks all traffic on its layer (the filters do
+        // not set FWPM_FILTER_FLAG_PERMIT_IF_CALLOUT_UNREGISTERED). While the filters are still
+        // there, keep the callouts: with the shutdown started they permit everything and pend
+        // nothing. The unload calls this again, which retries the filters first.
+        if !filters_removed {
+            return;
+        }
 
         // Nothing is pended anymore, so the callouts can be removed. This has to happen here and
         // not be left to the filter engine being dropped: unregistering a callout fails while an
@@ -607,7 +648,10 @@ impl Device {
                 _ = self
                     .connection_cache
                     .update_connection(key, crate::connection::Verdict::PermanentBlock);
-                _ = self.inject_blocked_packet(packet);
+                // Only the packet is lost if this fails: the operation is completed either way.
+                if let Err(err) = self.inject_blocked_packet(packet) {
+                    err!("failed to inject packet on shutdown: {} key={}", err, key);
+                }
             }
         }
     }

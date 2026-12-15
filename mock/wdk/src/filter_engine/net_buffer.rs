@@ -18,6 +18,9 @@ pub struct NET_BUFFER_LIST {
     /// The next net buffer of the same list (the real `NET_BUFFER::Next`): a
     /// node whose own `next` is unused. Null for a list of one net buffer.
     pub next_nb: *mut NET_BUFFER_LIST,
+    /// The receive checksum-offload flags (`NetBufferListInfo[TcpIpChecksumNetBufferListInfo]`),
+    /// see [`rx_checksum`]. Set on the head node of a list.
+    pub rx_checksum: u32,
 }
 
 impl NET_BUFFER_LIST {
@@ -32,6 +35,7 @@ impl NET_BUFFER_LIST {
             next: core::ptr::null_mut(),
             injected_by_self: None,
             next_nb: core::ptr::null_mut(),
+            rx_checksum: 0,
         })
     }
 
@@ -205,6 +209,19 @@ pub struct NetBufferList {
     acct: u64,
 }
 
+/// The receive bits of `NDIS_TCP_IP_CHECKSUM_NET_BUFFER_LIST_INFO`
+/// (km/ndis/nblchecksum.h), as `NetBufferList::receive_checksum_flags` returns them: what the
+/// miniport checked of a received packet's checksums.
+pub mod rx_checksum {
+    pub const TCP_FAILED: u32 = 1 << 0;
+    pub const UDP_FAILED: u32 = 1 << 1;
+    pub const IP_FAILED: u32 = 1 << 2;
+    pub const TCP_SUCCEEDED: u32 = 1 << 3;
+    pub const UDP_SUCCEEDED: u32 = 1 << 4;
+    pub const IP_SUCCEEDED: u32 = 1 << 5;
+    pub const LOOPBACK: u32 = 1 << 6;
+}
+
 impl NetBufferList {
     pub fn new(nbl: *mut NET_BUFFER_LIST) -> NetBufferList {
         NetBufferList {
@@ -212,6 +229,11 @@ impl NetBufferList {
             data: None,
             acct: 0,
         }
+    }
+
+    /// The receive checksum-offload flags of the list ([`rx_checksum`]), 0 if none.
+    pub fn receive_checksum_flags(&self) -> u32 {
+        unsafe { self.nbl.as_ref().map_or(0, |nbl| nbl.rx_checksum) }
     }
 
     /// Test helper: build an *owned* NBL directly from bytes (so `get_data` /

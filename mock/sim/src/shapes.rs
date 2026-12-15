@@ -19,6 +19,7 @@ pub(crate) fn packet_list(
     direction: Direction,
     ip_header_size: u32,
     v6: Option<bool>,
+    rx_checksum: u32,
 ) -> PyResult<(CalloutOutcome, Vec<Vec<usize>>)> {
     if nbls.is_empty() || nbls.iter().any(|nbl| nbl.is_empty()) {
         return Err(PyValueError::new_err("every net buffer list needs a net buffer"));
@@ -42,6 +43,6 @@ pub(crate) fn packet_list(
         specs.push(list);
     }
     let ipv6 = ipv6.unwrap_or(false);
-    let (result, offsets) = py.detach(|| shapes::packet_list(specs, direction, ipv6, ip_header_size));
+    let (result, offsets) = py.detach(|| shapes::packet_list(specs, direction, ipv6, ip_header_size, rx_checksum));
     Ok((result.into(), offsets))
 }

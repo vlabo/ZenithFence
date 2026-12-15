@@ -31,6 +31,7 @@ pub fn packet_list(
     direction: Direction,
     ipv6: bool,
     ip_header_size: u32,
+    rx_checksum: u32,
 ) -> (CalloutResult, Vec<Vec<usize>>) {
     // Every node is boxed, so its address stays put while the Vecs move.
     let mut lists: Vec<Vec<Box<NET_BUFFER_LIST>>> = nbls
@@ -44,6 +45,7 @@ pub fn packet_list(
     assert!(lists.iter().all(|l| !l.is_empty()) && !lists.is_empty());
     // Link the net buffers of each list, then the lists.
     for list in lists.iter_mut() {
+        list[0].rx_checksum = rx_checksum;
         for i in (1..list.len()).rev() {
             let next: *mut NET_BUFFER_LIST = list[i].as_mut();
             list[i - 1].next_nb = next;

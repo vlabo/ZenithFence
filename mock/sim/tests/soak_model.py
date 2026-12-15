@@ -91,13 +91,7 @@ NAME_TO_VERDICT = {name: value for value, name in VERDICT_NAMES.items()}
 # the driver does today, so long runs keep finding *other* problems; a named regression test in
 # test_soak.py asserts the intended behaviour (marked expectedFailure). `ZF_SOAK_STRICT=1` sets them
 # all False: every seed that runs into one then fails at it.
-KNOWN_ISSUES = {
-    # CleanEndedConnections evicts an ENDED connection as stale (it saw no traffic for its
-    # protocol's stale window but ended less than a minute ago) and sends a second connection_end
-    # for it (connection_cache.rs:245-251, device.rs:538-545). Intended: an ended connection is left
-    # to the one-minute window and reported once.
-    "stale_eviction_reports_ended_again": True,
-}
+KNOWN_ISSUES: dict[str, bool] = {}
 
 # ---- Time --------------------------------------------------------------------------------------
 
@@ -557,13 +551,21 @@ class Model:
                 x.outcome = "absorb"
             return
         if key.any_loopback:  # :375 loopback cannot pend: Accept, info-only, permit
-            self._add(key, "inbound", pid, verdict=2)
+            self._count_first_rx(self._add(key, "inbound", pid, verdict=2), packet)
             self._info_only(key, pid, "inbound")
             x.outcome = "permit"
             return
-        self._add(key, "inbound", pid)  # :411
+        self._count_first_rx(self._add(key, "inbound", pid), packet)  # :411
         self._queue(self._accept_pend(key, plan, packet), pid, 3, packet)  # :414-421
         x.outcome = "absorb"
+
+    @staticmethod
+    def _count_first_rx(conn: Conn, packet: bytes) -> None:
+        """The packet layer passed the connection's first packet uncounted (no entry yet), so ALE
+        counts it on the new connection (`add_connection` first_rx). An existing duplicate folds it
+        in (connection_cache.rs add_connection)."""
+        conn.rx_bytes += len(packet)
+        conn.rx_packets += 1
 
     def _accept_pend(self, key: Key, plan: int | None, packet: bytes) -> Pend:
         return Pend(self.next_id, key, "ale", "inbound", plan, Inject(True, key.v6, True, packet))
@@ -644,10 +646,10 @@ class Model:
 
     def endpoint_close(self, key: Key, pid: int) -> None:
         """ale_callouts.rs:558 / :589 -> connection_cache.rs:169 end_connection: the exact
-        connection (no access refresh) is ended (again, if it already was) and reported with the
-        closing process's pid."""
+        connection (no access refresh) is ended and reported with the closing process's pid. One
+        that already ended is left as it is (its end was reported then)."""
         conn = self.find_exact(key)
-        if conn is None:
+        if conn is None or conn.ended:
             return
         conn.ended = True
         conn.end_v = self.now
@@ -659,14 +661,17 @@ class Model:
 
     def resource_release(self, proto: int, port: int, v6: bool) -> None:
         """ale_callouts.rs:660 -> connection_cache.rs:183 end_all_on_port: every connection on the
-        port that has not ended is ended and reported, pid 0 (the release carries none here)."""
+        port that has not ended is ended and reported with the pid of its start event, except an
+        accepted (inbound) TCP connection: the listener closing does not end it."""
         if proto not in (TCP, UDP):
             return
         for conn in self.slots.get((v6, proto, port), []):
+            if proto == TCP and conn.direction == "inbound":
+                continue
             if not conn.ended:
                 conn.ended = True
                 conn.end_v = self.now
-                self.x.events.append(self._end_event(conn, 0))
+                self.x.events.append(self._end_event(conn, conn.pid))
 
     # ---- commands -------------------------------------------------------------------------------
 
@@ -725,7 +730,8 @@ class Model:
         """device.rs:533 -> connection_cache.rs:222 ports_clean_ended, per IP version: in walk
         order, an ended connection whose end is over ENDED_RETENTION_MS old is removed silently;
         else, up to MAX_STALE_EVICTIONS connections last accessed over their protocol's STALE_MS
-        ago are evicted and reported (connection_end with the connection's own pid)."""
+        ago are evicted and reported (connection_end with the connection's own pid). An ended
+        connection is never evicted as stale: it waits for its window."""
         for v6 in (False, True):
             evicted = 0
             for proto in (TCP, UDP):
@@ -735,10 +741,7 @@ class Model:
                         if conn.ended and self.now - conn.end_v > ENDED_RETENTION_MS:
                             continue
                         stale = self.now - conn.access_v > STALE_MS[proto]
-                        if stale and evicted < MAX_STALE_EVICTIONS:
-                            if conn.ended and not self.issues["stale_eviction_reports_ended_again"]:
-                                kept.append(conn)  # intended: an ended connection waits for its window
-                                continue
+                        if not conn.ended and stale and evicted < MAX_STALE_EVICTIONS:
                             self.x.events.append(self._end_event(conn, conn.pid))
                             evicted += 1
                             continue

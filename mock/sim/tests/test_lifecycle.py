@@ -83,6 +83,12 @@ def first_payload(flow: Flow) -> bytes | None:
     return b"first" if flow.protocol == UDP else None
 
 
+def accept_size(flow: Flow) -> int:
+    """The wire size of the packet `authorize(..., inbound=True)` hands ALE recv-accept. ALE counts
+    it as the connection's first rx packet: the packet layer ran before the entry existed."""
+    return wire_size(flow, len(first_payload(flow) or b""))
+
+
 def authorize(test, sim, flow: Flow, *, pid: int, inbound: bool = False, expect=Verdict.PERMANENT_ACCEPT):
     """The OS authorizes a new connection at ALE; it pends and the agent decides."""
     run = sim.ale_accept if inbound else sim.ale_connect
@@ -157,8 +163,8 @@ class EndpointCloseTests(unittest.TestCase):
                 self.assertEqual((end.flow, end.pid, end.direction), (flow, 4200, "inbound"))
                 self.assertEqual(
                     counters(end),
-                    (2, wire_size(flow, 50) + wire_size(flow, 60), 1, wire_size(flow, 300)),
-                    "rx must be what arrived for the server, tx what it sent",
+                    (2, wire_size(flow, 50) + wire_size(flow, 60), 2, accept_size(flow) + wire_size(flow, 300)),
+                    "rx must be what arrived for the server (its first packet included), tx what it sent",
                 )
 
     def test_late_packets_after_close_keep_the_verdict(self):
@@ -188,17 +194,14 @@ class EndpointCloseTests(unittest.TestCase):
                     self.assertEqual(asked(late), [], "late packets are not sent to the agent")
                     self.assertEqual(ends(late), [], "late packets cause no further end event")
 
-    # ZF-06 (docs/sim-findings.md)
-    @unittest.expectedFailure
+    # ZF-06 (docs/sim-findings.md), fixed
     def test_connection_end_is_sent_only_once(self):
-        """ISSUE (driver bug, low): a second end signal for an already ended connection sends a
-        second `connection_end` and moves its end time forward. Real cases: the OS indicates the
-        closure again, or a port release ends the socket's connections before the endpoint
-        closure of one of them arrives (`end_connection` in connection_cache.rs:150 calls
-        `conn.end()` and the callback with no `has_ended()` check, while `end_all_on_port`,
-        line 177, does check). The agent then sees the connection end twice, and if it adds up
-        end counters, counts its traffic twice. Expected: one end event per connection, whatever
-        signals arrive."""
+        """A second end signal for an already ended connection must not send a second
+        `connection_end` or move its end time. Real cases: the OS indicates the closure again, or
+        a port release ends the socket's connections before the endpoint closure of one of them
+        arrives. Otherwise the agent sees the connection end twice, and if it adds up end
+        counters, counts its traffic twice. One end event per connection, whatever signals
+        arrive."""
         for order in ("close, close", "release, close"):
             with self.subTest(order=order), attached() as (sim, _agent):
                 flow = Flow("udp", "10.0.0.5", 50300, "93.184.215.14", 4000)
@@ -358,17 +361,13 @@ class ResourceReleaseTests(unittest.TestCase):
             self.assertEqual(ends(drain_events(sim)), [])
             self.assertEqual(sim.active_conn_count, 1)
 
-    # ZF-20 (docs/sim-findings.md)
-    @unittest.expectedFailure
+    # ZF-20 (docs/sim-findings.md), decided
     def test_release_reports_the_connections_process(self):
-        """ISSUE (questionable, needs a decision; partly sim fidelity): the end events of a release
-        carry the pid of the release classify (`data.get_process_id()`, ale_callouts.rs:660 / 679),
-        not the pid the connection was authorized with. zfsim's `resource_release` cannot pass a
-        pid and the harness sends 0 (mock/harness/src/api.rs `resource_release_v4`), so the agent
-        gets pid 0 here. On Windows the release carries the socket owner's pid, which usually
-        matches, but the connection's own pid is what the driver already reports when it evicts a
-        stale connection (device.rs:521), and it is the one the agent knows the connection by.
-        Expected: the connection's pid."""
+        """The end events of a release carry the pid of the connection's start event, the one the
+        agent knows it by (as stale eviction does), not the pid of the release classify (0 in the
+        sim, mock/harness/src/api.rs `resource_release_v4`). A known gap is left as a TODO in
+        ale_callouts.rs: the two can differ on Windows, and a connection the packet layer
+        re-created after an eviction has pid 0."""
         with attached() as (sim, _agent):
             flow = Flow("udp", "10.0.0.5", 5600, "198.51.100.1", 4000)
             authorize(self, sim, flow, pid=5100)
@@ -377,18 +376,14 @@ class ResourceReleaseTests(unittest.TestCase):
             [end] = ends(drain_events(sim))
             self.assertEqual(end.pid, 5100, "the end event must name the process the connection belongs to")
 
-    # ZF-19 (docs/sim-findings.md)
-    @unittest.expectedFailure
+    # ZF-19 (docs/sim-findings.md), fixed
     def test_closing_a_listener_does_not_end_accepted_connections(self):
-        """ISSUE (questionable, needs a decision): a TCP server listens on 443 and accepted three
-        clients; the accepted sockets share local port 443 but never bound it. When the server
-        closes its listening socket (a graceful restart that drains open connections), Windows
-        releases the listener's port. The driver ends every connection on port 443
-        (`end_all_on_port`, connection_cache.rs:164), so the agent hears the three live clients
-        ended; a minute later CleanEndedConnections forgets them, and the next reply the server
-        sends each of them goes to the agent again as a new flow with no pid. The release has no
-        remote side, so the driver cannot tell the listener from a connection. Expected: the
-        accepted connections stay active until their own endpoint closure."""
+        """A TCP server listens on 443 and accepted three clients; the accepted sockets share local
+        port 443 but never bound it. When the server closes its listening socket (a graceful
+        restart that drains open connections), Windows releases the listener's port. The release
+        has no remote side, but an accepted connection is the one ALE recv-accept created
+        (inbound), so the release leaves it: it stays active until its own endpoint closure, which
+        still ends it."""
         with attached() as (sim, _agent):
             clients = [Flow("tcp", "10.0.0.5", 443, f"198.51.100.{i}", 50000 + i) for i in range(1, 4)]
             for flow in clients:
@@ -397,6 +392,8 @@ class ResourceReleaseTests(unittest.TestCase):
             sim.resource_release("tcp", 443)
             self.assertEqual(ends(drain_events(sim)), [], "accepted connections must not be reported ended")
             self.assertEqual(sim.active_conn_count, len(clients))
+            sim.endpoint_close(clients[0], pid=5200)
+            self.assertEqual(len(ends(drain_events(sim))), 1, "its own closure ends it")
 
 
 # =============================================================================================
@@ -644,18 +641,13 @@ class CleanEndedTests(unittest.TestCase):
         self.assertEqual(len(set(reported)), v4 + v6, "and none twice")
         self.assertEqual(state["active"], 0)
 
-    # ZF-07 (docs/sim-findings.md)
-    @unittest.expectedFailure
+    # ZF-07 (docs/sim-findings.md), fixed
     def test_ended_idle_connection_is_not_reported_again(self):
-        """ISSUE (driver bug, medium): a UDP socket that has been quiet for longer than its stale
-        window (5 min) is closed (endpoint closure: `connection_end` #1). The next
-        CleanEndedConnections, within the minute the ended entry is kept, finds it idle past the
-        window and evicts it as stale, sending `connection_end` #2 (`ports_clean_ended`,
-        connection_cache.rs: the stale check does not skip ended connections, and the close does
-        not refresh the access time). The agent sees the connection end twice. The per-protocol
-        windows did not fix this, only moved it: the connection now has to be idle past its own
-        protocol's window before the close, instead of two minutes. Expected: an ended connection
-        is only removed, never reported again. IPv4 and IPv6."""
+        """A UDP socket that has been quiet for longer than its stale window (5 min) is closed
+        (endpoint closure: `connection_end`). The next CleanEndedConnections, within the minute
+        the ended entry is kept, finds it idle past the window; the close does not refresh the
+        access time. It must not evict it as stale and send a second `connection_end`: an ended
+        connection is only removed, never reported again. IPv4 and IPv6."""
         state = run_isolated(f"""
             with attached() as (sim, agent):
                 sim.advance_clock(5_000)
@@ -732,12 +724,16 @@ class ConnectionsUpdateTests(unittest.TestCase):
         counters."""
         with attached() as (sim, _agent):
             traffic = {}
+            # The rx counted at ALE: the first packet of an inbound connection.
+            first_rx = {}
             for i, flow in enumerate(OUTBOUND_FLOWS):
                 authorize(self, sim, flow, pid=6000)
                 traffic[flow] = (i + 1, 10 * (i + 1), i, 7 * i)
+                first_rx[flow] = (0, 0)
             for i, flow in enumerate(INBOUND_FLOWS):
                 authorize(self, sim, flow, pid=6001, inbound=True)
                 traffic[flow] = (i, 5 * i, i + 1, 11 * (i + 1))
+                first_rx[flow] = (1, accept_size(flow))
             for flow, (tx, tx_size, rx, rx_size) in traffic.items():
                 for _ in range(tx):
                     sim.packet(flow, "outbound", bytes(tx_size))
@@ -755,9 +751,10 @@ class ConnectionsUpdateTests(unittest.TestCase):
             self.assertEqual(set(by_flow), set(traffic), "every active connection is reported")
             for flow, (tx, tx_size, rx, rx_size) in traffic.items():
                 self.assertEqual(len(by_flow[flow]), 1, f"{flow} reported more than once")
+                first_packets, first_bytes = first_rx[flow]
                 self.assertEqual(
                     counters(by_flow[flow][0]),
-                    (tx, tx * wire_size(flow, tx_size), rx, rx * wire_size(flow, rx_size)),
+                    (tx, tx * wire_size(flow, tx_size), rx + first_packets, rx * wire_size(flow, rx_size) + first_bytes),
                     f"counters of {flow}",
                 )
             self.assertGreater(batch.timestamp, 0, "update_end carries the driver's clock as the next cursor")
@@ -833,7 +830,7 @@ class ConnectionsUpdateTests(unittest.TestCase):
             drain_events(sim)
             after = request_update(sim, before.timestamp)
             self.assertEqual([e.flow for e in after.updates], [fresh])
-            self.assertEqual(counters(after.updates[0]), (0, 0, 1, wire_size(fresh, 20)))
+            self.assertEqual(counters(after.updates[0]), (0, 0, 2, accept_size(fresh) + wire_size(fresh, 20)))
 
     def test_update_of_many_connections(self):
         """A busy machine: many connections across TCP/UDP and IPv4/IPv6. One request reports each
@@ -909,7 +906,12 @@ class SharedPortTests(unittest.TestCase):
                     if i % 2 == 0:
                         self.assertEqual(
                             counters(got[flow]),
-                            (1, wire_size(flow, 2 * i), i % 3 + 1, (i % 3 + 1) * wire_size(flow, i)),
+                            (
+                                1,
+                                wire_size(flow, 2 * i),
+                                i % 3 + 2,
+                                wire_size(flow, len(b"SYN")) + (i % 3 + 1) * wire_size(flow, i),
+                            ),
                             f"client {i}'s counters were mixed up with another client's",
                         )
                 self.assertEqual(sim.active_conn_count, clients - len(got))
@@ -1210,8 +1212,8 @@ class LoopbackTests(unittest.TestCase):
                 self.assertEqual(counters(got[client]), (1, wire_size(client, 5), 1, wire_size(client, 6)))
                 self.assertEqual(
                     counters(got[server]),
-                    (1, wire_size(server, 6), 2, wire_size(server, 5) + wire_size(server, 4)),
-                    "the server counts what it received (including the packet sent to the agent)",
+                    (1, wire_size(server, 6), 3, wire_size(server, 0) + wire_size(server, 5) + wire_size(server, 4)),
+                    "the server counts what it received (including the accepted SYN and the packet sent to the agent)",
                 )
                 self.assertEqual(sim.active_conn_count, 0)
 
@@ -1273,16 +1275,14 @@ class CounterLifeTests(unittest.TestCase):
                     "each packet counted once",
                 )
 
-    # ZF-21 (docs/sim-findings.md)
-    @unittest.expectedFailure
+    # ZF-21 (docs/sim-findings.md), fixed
     def test_first_inbound_packet_is_counted(self):
-        """ISSUE (questionable, low): inbound, the IP packet layer runs before ALE recv-accept. The
-        first packet of a new inbound connection (TCP SYN, or the first UDP datagram, which for
-        QUIC is 1200+ bytes) reaches the packet layer while there is no entry yet, so it is passed
-        on uncounted (packet_callouts.rs:268); ALE then pends it and the verdict reinjects it at
-        the transport layer, which the packet layer never sees. The connection's rx counters miss
-        one packet, while outbound the released first datagram does cross the packet layer and is
-        counted. Expected: rx counts every packet the connection received."""
+        """Inbound, the IP packet layer runs before ALE recv-accept. The first packet of a new
+        inbound connection (TCP SYN, or the first UDP datagram, which for QUIC is 1200+ bytes)
+        reaches the packet layer while there is no entry yet, so it is passed on uncounted; ALE
+        then pends it and the verdict reinjects it at the transport layer, which the packet layer
+        never sees. ALE counts it on the connection it creates, so rx counts every packet the
+        connection received, as outbound does."""
         flow = Flow("udp", "10.0.0.5", 4433, "198.51.100.44", 50443)
         with attached() as (sim, _agent):
             initial = bytes(1200)

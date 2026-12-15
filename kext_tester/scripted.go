@@ -261,6 +261,10 @@ type scripted struct {
 	// the first), for {"cmd": "get_connections_update", "cursor": "last"}.
 	lastCursor atomic.Uint64
 	closed     atomic.Bool
+	// stdinBusy is held while a stdin command runs and is logged, so a read
+	// loop that ends because of that command (a "close") lets it finish and log
+	// stdin_done before the process exits.
+	stdinBusy sync.Mutex
 }
 
 func (s *scripted) writer(source string, spec map[string]any) io.Writer {
@@ -529,9 +533,11 @@ func (s *scripted) readStdin() {
 			s.log.write(map[string]any{"rec": "command_error", "source": "stdin", "error": err.Error()})
 			continue
 		}
+		s.stdinBusy.Lock()
 		s.runCommand(spec, nil, "stdin")
 		count++
 		s.log.write(map[string]any{"rec": "stdin_done", "count": count})
+		s.stdinBusy.Unlock()
 	}
 }
 
@@ -630,6 +636,11 @@ func runTestModes(pipePath string) int {
 		info, err := kext_interface.RecvInfo(reader)
 		frame := reader.take()
 		if err != nil {
+			if session.closed.Load() {
+				// The agent hung up itself: let the close finish and be logged.
+				session.stdinBusy.Lock()
+				session.stdinBusy.Unlock()
+			}
 			record := map[string]any{
 				"rec": "recv_error", "seq": seq, "error": err.Error(), "frame": hex.EncodeToString(frame),
 				"unknown_info_type": errors.Is(err, kext_interface.ErrorUnknownInfoType),
