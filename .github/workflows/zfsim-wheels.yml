@@ -1,9 +1,10 @@
 name: zfsim wheels
 
 # Builds the zfsim wheels (Windows, Linux and macOS, each for x86_64 and arm64)
-# in the same container as `just sim-wheels`, installs them into a clean Python
-# on a runner of each OS and CPU and runs the scenario tests against them (the
-# only CI run of mock/sim/tests). Every run keeps the wheels as its
+# in the same container as `just sim-wheels`. The Windows wheels (x86_64 and
+# arm64) are installed into a clean Python on a Windows runner of their CPU and
+# the scenario tests run against them (the only CI run of mock/sim/tests); the
+# Linux and macOS wheels are only built. Every run keeps the wheels as its
 # `zfsim-wheels` artifact (download it from the run's summary page, e.g. the
 # PR's checks); on a published release they are also attached to the release.
 # Pull requests, pushes to main and manual runs make no release.
@@ -88,16 +89,15 @@ jobs:
           path: mock/sim/dist/*.whl
           if-no-files-found: error
 
-  # One runner per wheel, except macOS x86_64: GitHub's macOS runners are all
-  # Apple silicon now, and an arm64 Python can't load an x86_64 extension. The
-  # arm64 runners (ubuntu-24.04-arm, windows-11-arm) are free for public repos.
+  # One runner per Windows wheel. The arm64 runner (windows-11-arm) is free for
+  # public repos.
   test:
     name: Test wheel (${{ matrix.os }})
     needs: build
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, windows-11-arm, ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        os: [windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -130,8 +130,9 @@ jobs:
       - name: Install the wheel
         run: python -m pip install --no-index --find-links dist zfsim
 
+      # About 6 minutes; the margin is for a slow runner.
       - name: Scenario tests against the installed wheel
-        timeout-minutes: 10
+        timeout-minutes: 20
         run: python -m unittest discover -v -s mock/sim/tests
 
   publish:

@@ -42,9 +42,12 @@ from go_agent_support import (
 from support import endpoint_name
 
 from zfsim import Flow, Sim, Verdict, wait_for, wait_verdict
-from zfsim.agents import REPO, start_kext_tester
+from zfsim.agents import start_kext_tester
 
 TESTS = Path(__file__).resolve().parent
+# The checkout these tests are in (mock/sim/tests), not zfsim.agents.REPO: that one is relative to
+# the zfsim package, which in CI is an installed wheel outside the checkout.
+REPO = TESTS.parents[2]
 
 # Header bytes the packet layer counts on top of a payload (IP + transport), see test_callouts.
 HEADERS = {(False, 6): 40, (False, 17): 28, (True, 6): 60, (True, 17): 48}

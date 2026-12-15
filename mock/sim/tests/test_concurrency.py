@@ -43,6 +43,7 @@ from concurrency_support import (
     THREADS,
     Injects,
     Recorder,
+    Rounds,
     logs_after,
     mem_stats,
     never_answer,
@@ -52,6 +53,7 @@ from concurrency_support import (
     run_isolated,
     run_threads,
     scale,
+    wait_for_agent,
     wait_settled,
 )
 from support import (
@@ -747,6 +749,7 @@ class CommandsUnderTrafficTests(unittest.TestCase):
         recorder = Recorder(lambda event: Verdict.PERMANENT_ACCEPT)
         per_thread = scale(60, 600)
         done = threading.Event()
+        rounds = Rounds(10)
         with attached(recorder) as (sim, _agent):
             injects = Injects(sim)
 
@@ -755,7 +758,8 @@ class CommandsUnderTrafficTests(unittest.TestCase):
                     rng = random.Random(seed)
                     seen: Counter = Counter()
                     mine: list[tuple[str, Flow]] = []
-                    for i in range(per_thread):
+                    i = 0
+                    while rounds.keep_going(i, per_thread):
                         v6 = rng.random() < 0.5
                         direction = "inbound" if i % 3 == 2 else "outbound"
                         flow = new_flow("udp" if direction == "outbound" else rng.choice(["udp", "tcp"]), v6)
@@ -763,6 +767,7 @@ class CommandsUnderTrafficTests(unittest.TestCase):
                         mine.append((direction, flow))
                         d, old = rng.choice(mine)
                         seen[(d, "data", outcome_name(sim.packet(old, d, PAYLOAD)))] += 1
+                        i += 1
                     return seen
 
                 return run
@@ -772,6 +777,7 @@ class CommandsUnderTrafficTests(unittest.TestCase):
                 while not done.is_set():
                     sim.send(CLEAR_CACHE)
                     clears += 1
+                    rounds.tick()
                     time.sleep(0.002)
                 return Counter(clears=clears)
 
@@ -1926,6 +1932,7 @@ class PipeRaceTests(unittest.TestCase):
         each), and the updates stick."""
         recorder = Recorder(lambda event: Verdict.PERMANENT_ACCEPT)
         per_thread = scale(50, 500)
+        rounds = Rounds(5)
         with attached(recorder) as (sim, _agent):
             injects = Injects(sim)
             decided = [new_flow("udp", v6) for _, v6 in FAMILIES for _ in range(4)]
@@ -1935,10 +1942,12 @@ class PipeRaceTests(unittest.TestCase):
             def traffic(seed: int):
                 def run() -> int:
                     rng = random.Random(seed)
-                    for _ in range(per_thread):
+                    done = 0
+                    while rounds.keep_going(done, per_thread):
                         flow = new_flow("udp", rng.random() < 0.5)
                         assert outcome_name(ale(sim, "outbound", flow)) == "absorb"
-                    return per_thread
+                        done += 1
+                    return done
 
                 return run
 
@@ -1955,6 +1964,7 @@ class PipeRaceTests(unittest.TestCase):
                         sim.send(PRINT_MEMORY_STATS)
                         sim.send(GET_LOGS)
                     sent += 1
+                    rounds.tick()
                     time.sleep(0.002)
                 return sent
 
@@ -2247,6 +2257,9 @@ class ChaosTest(unittest.TestCase):
                     mine: list[tuple[str, Flow]] = []
                     tally: Counter = Counter()
                     while time.monotonic() < deadline:
+                        # Every new flow must pend, so stay clear of the backlog limit (where the
+                        # driver blocks new flows by design, see the backlog tests above).
+                        wait_for_agent(sim, deadline)
                         op = rng.choices(
                             ["connect", "accept", "held", "reauth", "again", "data", "close", "release", "icmp"],
                             weights=[14, 8, 5, 4, 4, 40, 8, 2, 15],

@@ -16,6 +16,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import traceback
 from collections import Counter
 from collections.abc import Callable, Iterable
@@ -39,6 +40,42 @@ JOIN_TIMEOUT = 60.0
 def scale(default: int, soak: int) -> int:
     """`default` iterations for the normal run, `soak` under ZF_SOAK=1."""
     return soak if SOAK else default
+
+
+PACE_LIMIT = 8_192
+"""Pended packets or unread events above which `wait_for_agent` holds a racing thread: a quarter
+of the driver's backlog limit (32 768 of each, `Device::is_backlogged`), far enough below it that
+the racing threads' overshoot never reaches it."""
+
+
+def wait_for_agent(sim: Sim, deadline: float) -> None:
+    """Holds the calling thread while the agent is behind (`PACE_LIMIT`), until `deadline`
+    (`time.monotonic`). For races that expect every new flow to pend: with a release build the
+    threads produce faster than a Python agent answers, and once the backlog is full the driver
+    fails new flows closed (blocks them without pending), which is its job, not a race."""
+    while (sim.packet_cache_len >= PACE_LIMIT or sim.pending_events >= PACE_LIMIT) and time.monotonic() < deadline:
+        time.sleep(0.001)
+
+
+class Rounds:
+    """Counts the rounds of a thread that sends commands while the racing threads make traffic,
+    so the traffic keeps going until the commands had `minimum` rounds: with a release build the
+    traffic is otherwise over before the command thread got going, and nothing overlapped."""
+
+    def __init__(self, minimum: int) -> None:
+        self.minimum = minimum
+        self.count = 0
+        self.enough = threading.Event()
+
+    def tick(self) -> None:
+        """One round done (called by the command thread only)."""
+        self.count += 1
+        if self.count >= self.minimum:
+            self.enough.set()
+
+    def keep_going(self, done: int, at_least: int) -> bool:
+        """For a racing thread that made `done` of its `at_least` iterations."""
+        return done < at_least or not self.enough.is_set()
 
 
 # ---- Threads ----------------------------------------------------------------------------------

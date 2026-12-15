@@ -62,8 +62,12 @@ def run_seed_subprocess(
         command += ["--script", script]
     if strict:
         command.append("--strict")
+    # The zfsim this process uses (the source tree's or an installed wheel's), not the source
+    # tree's unconditionally: against a wheel the source tree has no native module.
+    import zfsim
+
     env = dict(os.environ)
-    paths = [str(HERE.parent / "python"), str(HERE), env.get("PYTHONPATH")]
+    paths = [str(Path(zfsim.__file__).resolve().parents[1]), str(HERE), env.get("PYTHONPATH")]
     env["PYTHONPATH"] = os.pathsep.join(filter(None, paths))
     started = time.monotonic()
     try:

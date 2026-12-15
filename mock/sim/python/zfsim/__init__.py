@@ -1,4 +1,4 @@
-"""Drive the real ZenithFence driver (over the mock WDK) from Python.
+r"""Drive the real ZenithFence driver (over the mock WDK) from Python.
 
     from zfsim import Sim, Flow, Verdict
 
