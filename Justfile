@@ -43,7 +43,7 @@ test-protocol:
 
 [working-directory: './kext_interface']
 test-kext-interface:
-	go test -run 'TestRustInfoFile|TestInfoDiffFile'
+	go test -run 'TestRustInfoFile|TestInfoDiffFile|TestOpenPipe|TestFramedConn'
 
 [working-directory: './kext_interface']
 kext-interface-gen:
@@ -107,6 +107,7 @@ sim-test: sim-build sim-build-agent
 	#!pwsh.exe -File
 	$env:PYTHONPATH = (Resolve-Path ./mock/sim/python).Path
 	{{python}} -m unittest discover -v -s ./mock/sim/tests
+	exit $LASTEXITCODE
 
 [unix]
 sim-test: sim-build sim-build-agent
@@ -134,6 +135,7 @@ mock-docker *args:
 	New-Item -ItemType Directory -Force ./mock/sim/docker/agent | Out-Null
 	Copy-Item ../nexufend/cmds/agent/testdata/nexufend-agent-mock-kext ./mock/sim/docker/agent/
 	docker compose -f ./mock/sim/docker/compose.yaml up --build {{args}}
+	exit $LASTEXITCODE
 
 [unix]
 mock-docker *args:
@@ -147,6 +149,7 @@ sim-attach: sim-build-agent
 	#!pwsh.exe -File
 	$env:ZF_SIM_PIPE = "\\.\pipe\ZenithFence"
 	& "./kext_tester.exe"
+	exit $LASTEXITCODE
 
 [unix]
 sim-attach: sim-build-agent

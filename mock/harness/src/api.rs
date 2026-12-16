@@ -21,7 +21,7 @@ use wdk::filter_engine::net_buffer::NET_BUFFER_LIST;
 pub use wdk::filter_engine::packet::InjectedPacket;
 
 pub use driver::connection::Direction;
-use driver::connection::Key;
+use driver::connection::{Connection, Key};
 
 pub use wdk::filter_engine::classify::{FWP_ACTION_BLOCK, FWP_ACTION_PERMIT};
 
@@ -287,6 +287,9 @@ where
     F: FnOnce(CalloutData),
 {
     let mut classify_out = ClassifyOut::new();
+    // ---- Resource accounting ----: the callout must hand the NBL back with
+    // its data offset where it found it (every retreat undone).
+    let data_offset = nbl.data_offset;
     {
         let data = CalloutData::mock(
             layer,
@@ -297,7 +300,24 @@ where
             ip_header_size,
             transport_header_size,
         );
+        // ---- Resource accounting ----: the callout runs as driver code.
+        let _ctx = wdk::accounting::enter(wdk::accounting::context_for_layer(layer));
         callout(data);
+    }
+    // ---- Resource accounting ----: an offset past the end of the bytes (a
+    // packet shorter than its IP header, which never reaches a real callout)
+    // cannot be restored by the mock's clamped advance; not checked.
+    if data_offset <= nbl.data.len() && nbl.data_offset != data_offset {
+        wdk::accounting::error(
+            wdk::accounting::ERR_UNBALANCED_RETREAT,
+            "net_buffer",
+            0,
+            None,
+            format!(
+                "{:?} callout returned with the data offset at {} (was {})",
+                layer, nbl.data_offset, data_offset
+            ),
+        );
     }
     // `nbl` is owned here and only dropped at end of scope; the callout has
     // returned, so reading `classify_out` is sound.
@@ -336,15 +356,14 @@ pub fn live_ids() -> Vec<u64> {
         .unwrap_or_default()
 }
 
-/// The connection cache's verdict for `spec`, if any. This is how a harness
-/// observes the agent's (asynchronous) verdict landing, like the OS observes
-/// the ALE re-authorization outcome.
+/// The connection cache's verdict for `spec`, if any, whether the connection
+/// has ended or not. This is how a harness observes the agent's (asynchronous)
+/// verdict landing, like the OS observes the ALE re-authorization outcome.
 pub fn verdict_for_v4(spec: TupleSpecV4) -> Option<u8> {
     let key = key_v4(&TupleV4::from_spec(&spec));
     driver::entry::get_device()?
         .connection_cache
-        .get_verdict(&key)
-        .map(|verdict| verdict as u8)
+        .with_connection_v4(&key, |conn| conn.get_verdict() as u8)
 }
 
 /// See [`verdict_for_v4`]; v6 flavor.
@@ -352,8 +371,7 @@ pub fn verdict_for_v6(spec: TupleSpecV6) -> Option<u8> {
     let key = key_v6(&TupleV6::from_spec(&spec));
     driver::entry::get_device()?
         .connection_cache
-        .get_verdict(&key)
-        .map(|verdict| verdict as u8)
+        .with_connection_v6(&key, |conn| conn.get_verdict() as u8)
 }
 
 /// Take every packet the driver injected since the last drain (the mock

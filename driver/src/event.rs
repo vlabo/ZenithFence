@@ -1,9 +1,9 @@
 use protocol::info::{
     ConnectionEndV4, ConnectionEndV6, ConnectionInfoV4, ConnectionInfoV6, ConnectionUpdateEnd,
-    ConnectionUpdateV4, ConnectionUpdateV6, Info, Writer,
+    ConnectionUpdateV4, ConnectionUpdateV6, Info, Sink, Writer,
 };
 
-use crate::id_cache::IdCache;
+use crate::id_cache::{IdCache, PACKET_MISSING_ID};
 
 /// An event waiting for user space to read it.
 ///
@@ -37,22 +37,35 @@ impl Event {
         }
     }
 
+    /// The packet whose payload a packet event carries, and the payload's length. Other kinds
+    /// carry none.
+    pub fn payload_of(&self) -> (u64, usize) {
+        match self {
+            Event::ConnectionV4(info) => (info.id, info.payload_len as usize),
+            Event::ConnectionV6(info) => (info.id, info.payload_len as usize),
+            _ => (PACKET_MISSING_ID, 0),
+        }
+    }
+
     /// Serializes the event into `writer`. A packet event takes its payload from `packet_cache`;
     /// if the packet is no longer there (it expired), the payload is sent as zeros.
     pub fn write(&self, writer: &mut Writer, packet_cache: &IdCache) {
+        let (id, _) = self.payload_of();
+        packet_cache.with_payload(id, |payload| self.write_with_payload(writer, payload));
+    }
+
+    /// Serializes the event into `sink`, a packet event with `payload` (sent as zeros if it is not
+    /// the announced length). Other kinds ignore `payload`.
+    pub fn write_with_payload(&self, sink: &mut impl Sink, payload: &[u8]) {
         match self {
-            Event::ConnectionV4(info) => {
-                packet_cache.with_payload(info.id, |payload| info.write(writer, payload))
-            }
-            Event::ConnectionV6(info) => {
-                packet_cache.with_payload(info.id, |payload| info.write(writer, payload))
-            }
-            Event::EndV4(info) => info.write(writer),
-            Event::EndV6(info) => info.write(writer),
-            Event::UpdateV4(info) => info.write(writer),
-            Event::UpdateV6(info) => info.write(writer),
-            Event::UpdateEnd(info) => info.write(writer),
-            Event::Log(info) => info.write(writer),
+            Event::ConnectionV4(info) => info.write(sink, payload),
+            Event::ConnectionV6(info) => info.write(sink, payload),
+            Event::EndV4(info) => info.write(sink),
+            Event::EndV6(info) => info.write(sink),
+            Event::UpdateV4(info) => info.write(sink),
+            Event::UpdateV6(info) => info.write(sink),
+            Event::UpdateEnd(info) => info.write(sink),
+            Event::Log(info) => info.write(sink),
         }
     }
 }

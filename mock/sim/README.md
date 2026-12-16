@@ -86,7 +86,85 @@ Helpers in Python:
   (re-presents injected packets the way the OS would), and `random_flows(seed)`.
 - `zfsim.payloads`: DNS query / response, TLS ClientHello, HTTP bytes.
 - `zfsim.agents`: `PipeAgent` (a small agent in Python over the real pipe, what
-  the tests in `tests/` attach) and `start_kext_tester(name)` (the Go test agent).
+  the tests in `tests/` attach; its policy answers each event with a verdict, raw
+  command bytes or a list of them, to play a misbehaving agent too) and
+  `start_kext_tester(name)` (the Go test agent).
+
+## Fault injection
+
+Every call the mock kernel answers succeeds unless a test arms a fault on it, which
+is how the driver's error paths are reached (`tests/test_faults.py`):
+
+```python
+from zfsim import Sim, faults
+
+faults.fail("create_device")            # the next IoCreateDevice fails...
+try:
+    Sim()                               # ...so driver_entry fails and Sim raises
+except RuntimeError:
+    pass
+
+with Sim() as sim:
+    sim.fail("reset_all_filters", count=3)        # STATUS_FWP_TXN_IN_PROGRESS three times
+    sim.fail("clone_net_buffer", every=2)         # every 2nd packet copy fails
+    sim.fail("inject_transport", probability=0.2, seed=7, status="STATUS_FWP_INJECT_HANDLE_CLOSING")
+    ...
+    sim.fault_stats()["reset_all_filters"]        # {"calls": 4, "failures": 3, "armed": False}
+```
+
+The operations (`faults.OPS`, documented in `_native.pyi`): `create_device`,
+`ioqueue_new`, `filter_engine_open`, `commit`, `register_callout`, `worker_start`, `alloc_large` (any
+allocation of 1 MiB or more), `pend_operation`, `clone_net_buffer`, `retreat`,
+`inject_network`, `inject_transport`, `ioqueue_push`, `reset_all_filters`,
+`unregister_filters`, `unregister_callouts`, `sleep`. Each fails the way its real
+counterpart does, with the NTSTATUS given (an int or a name from `faults.STATUS`) or
+its usual one. Faults are process-wide and can be armed before a `Sim` exists (for
+the load); a `Sim` disarms them all when it closes or its load fails, and
+`clear_faults()` also zeroes the counters. For the teardown, where GetLogs no longer
+reaches the agent, `faults.take_driver_log()` reads the driver's log directly;
+`faults.wfp_registered()` and `faults.engine_drop_report()` show what is registered
+with WFP now and what the last unload left behind.
+## Resource accounting (leaks and double frees)
+
+<!-- ---- Resource accounting ---- -->
+On real hardware Driver Verifier bugchecks when the driver unloads with
+something still outstanding, or frees something twice. The mock kernel keeps the
+same books (`mock/wdk/src/accounting.rs`): each mock call that hands the driver a
+resource records it, the call that gives it back releases it, and a bad release
+is recorded instead of crashing.
+
+| | |
+|---|---|
+| `sim.resources()` | the books right now: `live` count per kind, `leaks` (live resources by the driver line that acquired them and the context it ran in), `errors` (double / unknown frees, a pended classify dropped unresolved, callouts unregistered with a classify pended, an IRP not completed, a callout leaving the NBL offset moved), and `heap` (the driver's pool allocations) |
+| `zfsim.last_unload_report()` | the same, right after the last `Sim` closed: everything still live is a leak |
+
+Kinds: `net_buffer_list` (a packet copy: NBL, net buffer, MDL and data),
+`classify_pend`, `filter_held_connection`, `irp`, `event_queue_entry`, and the
+per-driver `io_queue`, `device_object`, `symbolic_link`, `filter_engine_session`,
+`sublayer`, `callout`, `filter`, `injection_handle`, `nbl_pool`, `system_thread`.
+The driver heap is counted by the extension's global allocator: a block
+allocated while driver code ran (a callout, an IRP, the maintenance routine,
+`driver_entry`, the unload) is the driver's, wherever it is freed. The books
+start empty at each load. `tests/test_leaks.py` asserts a clean unload for each
+kind of scenario, and steady state under churn.
+
+Every unload is checked, whoever runs the sim: a test, `just mock-serve` with a
+real agent, or your own script. An unload that is not clean prints its problems
+to the process's stderr when the `Sim` closes, for example:
+
+```
+zfsim: the driver (load #84) unloaded with 1 problem(s):
+  8 driver heap block(s), 716 bytes, still allocated (irp:write: 8 block(s), 716 bytes)
+(details: zfsim.last_unload_report(); ZF_LEAK_REPORT=off|print|fail)
+```
+
+`ZF_LEAK_REPORT` (or `zfsim.set_leak_report()`) chooses what happens: `print`
+(the default), `fail` (printed, and `Sim.close()` / the end of the `with Sim()`
+block raises `RuntimeError`), or `off`. `zfsim.last_unload_problems()` returns
+the same lines. Blocks an earlier load leaked are not counted against a later
+one, even when the later one frees them (the driver's statics outlive an unload
+in this process).
+<!-- ---- end resource accounting ---- -->
 
 ## A real agent
 

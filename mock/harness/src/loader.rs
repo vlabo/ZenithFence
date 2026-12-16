@@ -43,7 +43,11 @@ pub fn load() -> NTSTATUS {
     wdk::ioqueue::set_default_blocking(true);
     let mut driver_object = Box::new(DRIVER_OBJECT::new());
     let mut registry = UNICODE_STRING;
-    let status = driver::driver_entry(driver_object.as_mut(), &mut registry);
+    let status = {
+        // ---- Resource accounting ----: driver_entry runs as driver code.
+        let _ctx = wdk::accounting::enter(wdk::accounting::CTX_DRIVER_ENTRY);
+        driver::driver_entry(driver_object.as_mut(), &mut registry)
+    };
     if status == STATUS_SUCCESS {
         *loaded = Some(LoadedDriver(driver_object));
     }
@@ -58,6 +62,8 @@ pub fn unload() {
         if let Some(driver_unload) = driver_object.DriverUnload {
             // Derived from `&mut`: the unload routine deletes the device object
             // in it, like the kernel's IoDeleteDevice.
+            // ---- Resource accounting ----: the unload runs as driver code.
+            let _ctx = wdk::accounting::enter(wdk::accounting::CTX_DRIVER_UNLOAD);
             unsafe { driver_unload(driver_object.as_mut()) };
         }
     }

@@ -30,6 +30,12 @@ var protocols = map[int]string{
 // with the verdict policy below, and returns once the script closes the endpoint.
 // Returns the process exit code.
 func runSimulation(pipePath string) int {
+	// The test modes (ZF_EVENT_LOG, ZF_POLICY, ZF_READ_BUFFER; see scripted.go).
+	// Without them nothing below changes.
+	if testModesRequested() {
+		return runTestModes(pipePath)
+	}
+
 	log.Printf("sim: attaching to mock driver %s", pipePath)
 	file, err := kext_interface.OpenSimConn(pipePath, 1024)
 	if err != nil {
@@ -65,6 +71,11 @@ func logInterfaceVersion() {
 func handleInfo(file io.ReadWriter, info kext_interface.Info) {
 	switch info := info.(type) {
 	case *kext_interface.ConnectionV4:
+		if info.IsInfoOnly() {
+			// Nothing waits for a verdict: the driver already permitted it.
+			log.Printf("info-only connection: pid=%d %+v:%d %s %+v:%d %s\n", info.ProcessId, net.IP(info.LocalIp[:]), info.LocalPort, "->", net.IP(info.RemoteIp[:]), info.RemotePort, protocols[int(info.Protocol)])
+			return
+		}
 		if info.Direction == 1 {
 			kext_interface.SendVerdictCommand(file, kext_interface.Verdict{Id: info.Id, Verdict: uint8(kext_interface.VerdictPermanentAccept)})
 			log.Printf("handling packet packet: %d pid=%d %+v:%d %s %+v:%d %s\n", info.Id, info.ProcessId, net.IP(info.LocalIp[:]), info.LocalPort, "->", net.IP(info.RemoteIp[:]), info.RemotePort, protocols[int(info.Protocol)])
@@ -79,6 +90,10 @@ func handleInfo(file io.ReadWriter, info kext_interface.Info) {
 			}
 		}
 	case *kext_interface.ConnectionV6:
+		if info.IsInfoOnly() {
+			log.Printf("info-only connection: pid=%d %+v:%d %s %+v:%d %s\n", info.ProcessId, net.IP(info.LocalIp[:]), info.LocalPort, "->", net.IP(info.RemoteIp[:]), info.RemotePort, protocols[int(info.Protocol)])
+			return
+		}
 		kext_interface.SendVerdictCommand(file, kext_interface.Verdict{Id: info.Id, Verdict: uint8(kext_interface.VerdictPermanentAccept)})
 		log.Printf("handling packet packet: %d pid=%d %+v:%d %s %+v:%d %s\n", info.Id, info.ProcessId, net.IP(info.LocalIp[:]), info.LocalPort, "->", net.IP(info.RemoteIp[:]), info.RemotePort, protocols[int(info.Protocol)])
 	case *kext_interface.LogLine:
@@ -87,6 +102,12 @@ func handleInfo(file io.ReadWriter, info kext_interface.Info) {
 		log.Printf("ending connection: pid=%d %+v:%d %s %+v:%d %s\n", info.ProcessId, net.IP(info.LocalIp[:]), info.LocalPort, "->", net.IP(info.RemoteIp[:]), info.RemotePort, protocols[int(info.Protocol)])
 	case *kext_interface.ConnectionEndV6:
 		log.Printf("ending connection: pid=%d %+v:%d %s %+v:%d %s\n", info.ProcessId, net.IP(info.LocalIp[:]), info.LocalPort, "->", net.IP(info.RemoteIp[:]), info.RemotePort, protocols[int(info.Protocol)])
+	case *kext_interface.ConnectionUpdateV4:
+		log.Printf("connection update: %+v:%d %s %+v:%d %s rx=%d/%d tx=%d/%d\n", net.IP(info.LocalIp[:]), info.LocalPort, "->", net.IP(info.RemoteIp[:]), info.RemotePort, protocols[int(info.Protocol)], info.RxBytes, info.RxPackets, info.TxBytes, info.TxPackets)
+	case *kext_interface.ConnectionUpdateV6:
+		log.Printf("connection update: %+v:%d %s %+v:%d %s rx=%d/%d tx=%d/%d\n", net.IP(info.LocalIp[:]), info.LocalPort, "->", net.IP(info.RemoteIp[:]), info.RemotePort, protocols[int(info.Protocol)], info.RxBytes, info.RxPackets, info.TxBytes, info.TxPackets)
+	case *kext_interface.ConnectionUpdateEnd:
+		log.Printf("connection update end: cursor=%d\n", info.Timestamp)
 	default:
 		panic(fmt.Sprintf("unexpected kext_interface.Info: %#v", info))
 	}

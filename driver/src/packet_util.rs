@@ -215,18 +215,51 @@ pub fn redirect_inbound_packet(
     }
 }
 
-pub fn recalc_header_checksums(packet: &mut [u8], ipv6: bool) {
+/// Which checksums `recalc_header_checksums` writes.
+#[derive(Clone, Copy)]
+pub struct ChecksumRewrite {
+    pub ip: bool,
+    pub tcp: bool,
+    pub udp: bool,
+}
+
+impl ChecksumRewrite {
+    /// Every checksum. An outbound packet's are often left to the NIC (checksum offload), and its
+    /// copy does not carry the offload info; a loopback packet never crossed a wire.
+    pub const ALL: Self = Self {
+        ip: true,
+        tcp: true,
+        udp: true,
+    };
+
+    /// Only those the miniport verified (`flags`: `rx_checksum`). A received packet's checksum
+    /// field can be invalid although its data was verified (RSC, a Hyper-V switch), and its copy
+    /// does not carry the receive flags. A checksum not verified is left as received, so the stack
+    /// checks it after the copy is injected: a segment corrupted in transit is not "repaired".
+    pub fn verified(flags: u32) -> Self {
+        use wdk::filter_engine::net_buffer::rx_checksum::{
+            IP_SUCCEEDED, TCP_SUCCEEDED, UDP_SUCCEEDED,
+        };
+        Self {
+            ip: flags & IP_SUCCEEDED != 0,
+            tcp: flags & TCP_SUCCEEDED != 0,
+            udp: flags & UDP_SUCCEEDED != 0,
+        }
+    }
+}
+
+pub fn recalc_header_checksums(packet: &mut [u8], ipv6: bool, which: ChecksumRewrite) {
     if ipv6 {
         if let Ok(mut ip_packet) = Ipv6Packet::new_checked(packet) {
             let src_addr = ip_packet.src_addr();
             let dst_addr = ip_packet.dst_addr();
-            if ip_packet.next_header() == IpProtocol::Udp {
+            if which.udp && ip_packet.next_header() == IpProtocol::Udp {
                 if let Ok(mut udp_packet) = UdpPacket::new_checked(ip_packet.payload_mut()) {
                     udp_packet
                         .fill_checksum(&IpAddress::Ipv6(src_addr), &IpAddress::Ipv6(dst_addr));
                 }
             }
-            if ip_packet.next_header() == IpProtocol::Tcp {
+            if which.tcp && ip_packet.next_header() == IpProtocol::Tcp {
                 if let Ok(mut tcp_packet) = TcpPacket::new_checked(ip_packet.payload_mut()) {
                     tcp_packet
                         .fill_checksum(&IpAddress::Ipv6(src_addr), &IpAddress::Ipv6(dst_addr));
@@ -235,21 +268,57 @@ pub fn recalc_header_checksums(packet: &mut [u8], ipv6: bool) {
         }
     } else {
         if let Ok(mut ip_packet) = Ipv4Packet::new_checked(packet) {
-            ip_packet.fill_checksum();
+            if which.ip {
+                ip_packet.fill_checksum();
+            }
+            // A fragment carries only a piece of the transport segment: the first one a
+            // checksum that covers the whole segment, the later ones no transport header
+            // at all. Leave the transport bytes alone. Fragmentation happens after
+            // checksum offload, so a fragment never needs a checksum filled in.
+            if ip_packet.more_frags() || ip_packet.frag_offset() != 0 {
+                return;
+            }
             let src_addr = ip_packet.src_addr();
             let dst_addr = ip_packet.dst_addr();
-            if ip_packet.next_header() == IpProtocol::Udp {
+            if which.udp && ip_packet.next_header() == IpProtocol::Udp {
                 if let Ok(mut udp_packet) = UdpPacket::new_checked(ip_packet.payload_mut()) {
                     udp_packet
                         .fill_checksum(&IpAddress::Ipv4(src_addr), &IpAddress::Ipv4(dst_addr));
                 }
             }
-            if ip_packet.next_header() == IpProtocol::Tcp {
+            if which.tcp && ip_packet.next_header() == IpProtocol::Tcp {
                 if let Ok(mut tcp_packet) = TcpPacket::new_checked(ip_packet.payload_mut()) {
                     tcp_packet
                         .fill_checksum(&IpAddress::Ipv4(src_addr), &IpAddress::Ipv4(dst_addr));
                 }
             }
+        }
+    }
+}
+
+/// Whether the packet's local address (its source outbound, its destination inbound)
+/// is a loopback address. Reads only the fixed IP header, so it works for a packet
+/// that has no key (a later fragment). `nb` must start at the IP header.
+pub fn is_local_loopback(nb: &NetBuffer, ipv6: bool, direction: Direction) -> bool {
+    if ipv6 {
+        let mut header = [0u8; IPV6_HEADER_LEN];
+        if nb.read_bytes(&mut header).is_err() {
+            return false;
+        }
+        let ip = Ipv6Packet::new_unchecked(&header[..]);
+        match direction {
+            Direction::Outbound => ip.src_addr().is_loopback(),
+            Direction::Inbound => ip.dst_addr().is_loopback(),
+        }
+    } else {
+        let mut header = [0u8; IPV4_HEADER_LEN];
+        if nb.read_bytes(&mut header).is_err() {
+            return false;
+        }
+        let ip = Ipv4Packet::new_unchecked(&header[..]);
+        match direction {
+            Direction::Outbound => ip.src_addr().is_loopback(),
+            Direction::Inbound => ip.dst_addr().is_loopback(),
         }
     }
 }
@@ -391,14 +460,24 @@ const IPPROTO_ROUTING: u8 = 43;
 const IPPROTO_FRAGMENT: u8 = 44;
 const IPPROTO_DSTOPT: u8 = 60;
 
-/// Bounds the extension-header walk. This is the chain depth (headers stacked in
-/// one packet), not the number of header types; a real-world packet almost never
-/// stacks more than 2-3.
-const MAX_IPV6_EXT_HEADERS: usize = 4;
+/// Bounds the extension-header walk by bytes, not by header count: RFC 8200 bounds
+/// neither the number of headers nor (below 2 KiB) their size, and tcpip.sys accepts
+/// long chains. Any chain that fits in this many bytes is walked to its end, so the
+/// packet is keyed by its real transport header. A longer chain, or one cut short by
+/// the end of the packet, is an error; it is never keyed by an extension header's
+/// number as if that were the transport protocol.
+const MAX_IPV6_EXT_CHAIN_LEN: usize = 1024;
 
-/// Upper bound on a single extension header's length; anything larger is treated
-/// as malformed.
-const MAX_IPV6_EXT_HEADER_LEN: usize = 256;
+/// The Fragment header has no length field: it is always 8 bytes, and its second
+/// byte is reserved and ignored on reception (RFC 8200 4.5).
+const IPV6_FRAGMENT_HEADER_LEN: usize = 8;
+
+fn is_ipv6_ext_header(next_header: u8) -> bool {
+    matches!(
+        next_header,
+        IPPROTO_HOPOPTS | IPPROTO_ROUTING | IPPROTO_FRAGMENT | IPPROTO_DSTOPT
+    )
+}
 
 /// This function extracts a key from a given IPv6 net buffer.
 /// The key contains the protocol, local and remote addresses and ports.
@@ -422,7 +501,7 @@ const MAX_IPV6_EXT_HEADER_LEN: usize = 256;
 pub fn get_key_from_nb_v6(nb: &NetBuffer, direction: Direction) -> Result<Option<Key>, String> {
     // Buffer large enough for the fixed IPv6 header, the bounded extension-header
     // chain, and the first 4 transport bytes (source + destination ports).
-    let mut headers = [0u8; IPV6_HEADER_LEN + MAX_IPV6_EXT_HEADERS * MAX_IPV6_EXT_HEADER_LEN + 4];
+    let mut headers = [0u8; IPV6_HEADER_LEN + MAX_IPV6_EXT_CHAIN_LEN + 4];
 
     // Read the fixed IPv6 header to get the addresses and the first Next Header.
     if read_prefix(nb, &mut headers, IPV6_HEADER_LEN).is_err() {
@@ -440,51 +519,50 @@ pub fn get_key_from_nb_v6(nb: &NetBuffer, direction: Direction) -> Result<Option
     // l4_offset starts right after the fixed 40-byte IPv6 header.
     let mut l4_offset = IPV6_HEADER_LEN;
 
-    // Walk the extension-header chain until the Next Header is an L4 protocol.
-    for _ in 0..MAX_IPV6_EXT_HEADERS {
-        // Stop once the current Next Header is not a known extension header; it
-        // is then the L4 protocol.
-        if nexthdr != IPPROTO_HOPOPTS
-            && nexthdr != IPPROTO_ROUTING
-            && nexthdr != IPPROTO_FRAGMENT
-            && nexthdr != IPPROTO_DSTOPT
-        {
-            break;
+    // Walk the extension-header chain until the Next Header is an L4 protocol. Most
+    // packets carry none and skip this. Otherwise copy as much of the packet as the
+    // buffer holds, once, and walk the chain in that copy: every read is bounded by
+    // `available`, and running past it (the chain is longer than the packet or than
+    // MAX_IPV6_EXT_CHAIN_LEN) is an error, never a key for another protocol.
+    if is_ipv6_ext_header(nexthdr) {
+        let available = core::cmp::min(nb.get_data_length() as usize, headers.len());
+        if read_prefix(nb, &mut headers, available).is_err() {
+            return Err("failed to read ipv6 extension headers".to_string());
         }
+        let chain = &headers[..available];
 
-        // Each extension header starts with [next_header:u8][hdr_ext_len:u8].
-        if read_prefix(nb, &mut headers, l4_offset + 2).is_err() {
-            return Err("failed to read ipv6 extension header".to_string());
+        // Each header is at least 8 bytes and l4_offset only grows, so this ends
+        // within available / 8 steps.
+        while is_ipv6_ext_header(nexthdr) {
+            // Each extension header starts with [next_header:u8][hdr_ext_len:u8].
+            let (Some(&ext_next_header), Some(&ext_hdr_len_units)) =
+                (chain.get(l4_offset), chain.get(l4_offset + 1))
+            else {
+                return Err("ipv6 extension-header chain does not fit".to_string());
+            };
+
+            let ext_hdr_len = if nexthdr == IPPROTO_FRAGMENT {
+                // Only the first fragment carries the transport header. The Fragment header
+                // holds the offset in the upper 13 bits of bytes 2-3; in a later fragment the
+                // bytes after the extension headers are payload, not ports.
+                let (Some(&hi), Some(&lo)) = (chain.get(l4_offset + 2), chain.get(l4_offset + 3))
+                else {
+                    return Err("failed to read ipv6 fragment header".to_string());
+                };
+                if u16::from_be_bytes([hi, lo]) >> 3 != 0 {
+                    return Ok(None);
+                }
+                IPV6_FRAGMENT_HEADER_LEN
+            } else {
+                // Extension-header length is given in 8-octet units, not counting the
+                // first 8 octets, so the total length is (hdrlen + 1) * 8.
+                (ext_hdr_len_units as usize + 1) * 8
+            };
+
+            // Move past this extension header; its Next Header drives the next step.
+            l4_offset += ext_hdr_len;
+            nexthdr = ext_next_header;
         }
-        let ext_next_header = headers[l4_offset];
-        let ext_hdr_len_units = headers[l4_offset + 1];
-
-        // Extension-header length is given in 8-octet units, not counting the
-        // first 8 octets, so the total length is (hdrlen + 1) * 8.
-        let ext_hdr_len = (ext_hdr_len_units as usize + 1) * 8;
-
-        // Reject ridiculously large / malformed headers.
-        if ext_hdr_len > MAX_IPV6_EXT_HEADER_LEN {
-            return Err("ipv6 extension header too large".to_string());
-        }
-
-        // Only the first fragment carries the transport header. The Fragment header holds the
-        // offset in the upper 13 bits of bytes 2-3; in a later fragment the bytes after the
-        // extension headers are payload, not ports.
-        if nexthdr == IPPROTO_FRAGMENT {
-            if read_prefix(nb, &mut headers, l4_offset + 4).is_err() {
-                return Err("failed to read ipv6 fragment header".to_string());
-            }
-            let offset_and_flags =
-                u16::from_be_bytes([headers[l4_offset + 2], headers[l4_offset + 3]]);
-            if offset_and_flags >> 3 != 0 {
-                return Ok(None);
-            }
-        }
-
-        // Move past this extension header; its Next Header drives the next step.
-        l4_offset += ext_hdr_len;
-        nexthdr = ext_next_header;
     }
 
     // nexthdr now holds the L4 protocol number and l4_offset points at the L4 header.

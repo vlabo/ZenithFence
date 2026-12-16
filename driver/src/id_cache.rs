@@ -1,7 +1,7 @@
 use core::mem;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use alloc::{collections::VecDeque, vec::Vec};
+use alloc::{collections::VecDeque, string::String, vec::Vec};
 use protocol::info::{ConnectionInfoV4, ConnectionInfoV6};
 use smoltcp::wire::{IpAddress, IpProtocol};
 use wdk::rw_spin_lock::Mutex;
@@ -14,8 +14,8 @@ use crate::{
 
 pub const PACKET_MISSING_ID: u64 = u64::MAX;
 
-/// The most packets held for a verdict at once. Each one is a copy of up to an MTU-sized packet,
-/// so this bounds the memory a stalled user space can make the driver hold to a few megabytes.
+/// The most packets held for a verdict at once. This bounds the memory a stalled user space can
+/// make the driver hold to 3.75 MiB (the entry array, allocated at load) + packet payload.
 /// Callers check `is_full` before capturing a packet, so concurrent callouts can overshoot it by
 /// about one entry per processor.
 pub const MAX_PENDING_PACKETS: usize = 32_768;
@@ -34,17 +34,26 @@ pub struct IdCache {
     // shared global), so the cache must be safe under `&self`. The id is handed
     // out with `fetch_add` *while holding the values lock* (see `push`).
     next_id: AtomicU64,
-    /// Packets taken out by `pop_expired`.
+    /// ALE-layer packets taken out by `pop_expired`.
     expired: AtomicUsize,
 }
 
 impl IdCache {
-    pub fn new() -> Self {
-        Self {
-            values: Mutex::new(VecDeque::with_capacity(MAX_PENDING_PACKETS)),
+    /// Allocates the whole entry array now, so a push does not allocate it. Fails if the pool has
+    /// no room for it, so the load fails instead of the allocation panicking.
+    pub fn new() -> Result<Self, String> {
+        let mut values = VecDeque::new();
+        if values.try_reserve_exact(MAX_PENDING_PACKETS).is_err() {
+            return Err(alloc::format!(
+                "failed to allocate a packet cache of {} entries",
+                MAX_PENDING_PACKETS
+            ));
+        }
+        Ok(Self {
+            values: Mutex::new(values),
             next_id: AtomicU64::new(1), // 0 is invalid id
             expired: AtomicUsize::new(0),
-        }
+        })
     }
 
     /// Whether the cache holds `MAX_PENDING_PACKETS`, so no more packets should be captured.
@@ -110,6 +119,26 @@ impl IdCache {
         f(payload.unwrap_or(&[]))
     }
 
+    /// A copy of the payload of the packet `id`, which must be `len` bytes long. Empty if the
+    /// packet is no longer cached or there is no memory for the copy.
+    pub fn copy_payload(&self, id: u64, len: usize) -> Vec<u8> {
+        let mut copy = Vec::new();
+        if len == 0 {
+            return copy;
+        }
+        // Allocated before the cache's lock is taken.
+        if copy.try_reserve_exact(len).is_err() {
+            crate::err!("no memory to copy a payload of {} bytes", len);
+            return copy;
+        }
+        self.with_payload(id, |payload| {
+            if payload.len() == len {
+                copy.extend_from_slice(payload);
+            }
+        });
+        copy
+    }
+
     #[allow(dead_code)]
     pub fn get_entries_count(&self) -> usize {
         let values = self.values.read_lock();
@@ -122,26 +151,39 @@ impl IdCache {
         return values.iter().map(|entry| entry.id).collect();
     }
 
-    /// Takes out every packet pushed before `cutoff_ms` (`get_monotonic_ms`). A cutoff of 0, which
-    /// a caller's saturating subtraction gives while the clock is younger than its window, takes
-    /// out nothing: no timestamp is below it, so a packet pushed at clock 0 is not old enough.
+    /// Takes out every ALE-layer packet pushed before `cutoff_ms` (`get_monotonic_ms`). A cutoff of
+    /// 0, which a caller's saturating subtraction gives while the clock is younger than its window,
+    /// takes out nothing: no timestamp is below it, so a packet pushed at clock 0 is not old enough.
+    ///
+    /// Only ALE-layer packets expire. Each one is a pended or deferred classify that holds the
+    /// connecting thread, or the connection, until it is completed, so it must be released even
+    /// when user space never answers. A packet-layer packet is a copy whose original was already
+    /// absorbed: nothing waits on it, so it stays until its verdict arrives or the cache is drained
+    /// (`pop_all`), however long user space is suspended. `MAX_PENDING_PACKETS` bounds how many can
+    /// pile up.
     pub fn pop_expired(&self, cutoff_ms: u64) -> Vec<(Key, Packet)> {
         let mut expired = Vec::new();
         let mut values = self.values.write_lock();
-        // The oldest entries are at the front.
-        while values
-            .front()
-            .is_some_and(|entry| entry.queued_at_ms < cutoff_ms)
-        {
-            if let Some(entry) = values.pop_front() {
+        // The deque is in time order, so the entries old enough form a prefix of it. The
+        // packet-layer entries in that prefix stay in place, which keeps the deque in id order for
+        // `pop_id`; they are walked over again on every pass, at most `MAX_PENDING_PACKETS` of them.
+        let mut old = values.partition_point(|entry| entry.queued_at_ms < cutoff_ms);
+        let mut index = 0;
+        while index < old {
+            if !matches!(values[index].value.1, Packet::AleLayer(_)) {
+                index += 1;
+                continue;
+            }
+            if let Some(entry) = values.remove(index) {
                 expired.push(entry.value);
             }
+            old -= 1;
         }
         self.expired.fetch_add(expired.len(), Ordering::Relaxed);
         expired
     }
 
-    /// The number of packets that expired without a verdict.
+    /// The number of ALE-layer packets that expired without a verdict.
     pub fn get_expired_count(&self) -> usize {
         self.expired.load(Ordering::Relaxed)
     }
@@ -152,12 +194,6 @@ impl IdCache {
         mem::swap(&mut *values, &mut new_values);
 
         return new_values;
-    }
-}
-
-impl Default for IdCache {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

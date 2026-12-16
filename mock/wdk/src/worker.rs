@@ -21,7 +21,13 @@ pub struct PeriodicWorker {
 impl PeriodicWorker {
     /// Starts a thread that calls `routine` every `interval_ms` milliseconds, the
     /// first time one interval from now.
+    #[track_caller]
     pub fn start(interval_ms: u32, routine: fn()) -> Result<Self, String> {
+        // ---- Fault injection ----
+        if let Some(status) = crate::fault::check(crate::fault::Op::WorkerStart) {
+            return Err(format!("failed to create worker thread: {}", crate::fault::status_name(status)));
+        }
+        // ---- end fault injection ----
         let signal = Arc::new(StopSignal {
             stopped: Mutex::new(false),
             cond: Condvar::new(),
@@ -44,9 +50,17 @@ impl PeriodicWorker {
                     return;
                 }
                 drop(stopped);
+                // ---- Resource accounting ----: the routine is driver code.
+                let _ctx = crate::accounting::enter(crate::accounting::CTX_WORKER);
                 routine();
             })
             .map_err(|err| format!("failed to create worker thread: {}", err))?;
+        // ---- Resource accounting ---- (PsCreateSystemThread + the object reference)
+        crate::accounting::acquire_n(
+            crate::accounting::SYSTEM_THREAD,
+            1,
+            Some(core::panic::Location::caller()),
+        );
 
         Ok(Self {
             signal,
@@ -67,6 +81,8 @@ impl PeriodicWorker {
             .unwrap_or_else(|p| p.into_inner()) = true;
         self.signal.cond.notify_all();
         _ = thread.join();
+        // ---- Resource accounting ---- (the thread ended; ObDereferenceObject)
+        crate::accounting::release_n(crate::accounting::SYSTEM_THREAD, 1, None);
     }
 }
 

@@ -3,7 +3,8 @@ use alloc::string::{String, ToString};
 use core::time::Duration;
 
 use crate::connection::{
-    Connection, ConnectionV4, ConnectionV6, Key, RedirectInfo, Verdict, PM_DNS_PORT, PM_SPN_PORT,
+    Connection, ConnectionV4, ConnectionV6, Direction, Key, RedirectInfo, Verdict, PM_DNS_PORT,
+    PM_SPN_PORT,
 };
 use crate::port_connections::{Entry, PortConnections};
 use smoltcp::wire::IpProtocol;
@@ -15,6 +16,24 @@ type PortArray<T> = [PortConnections<T>; PORT_COUT];
 /// The most stale connections one `clean_ended_connections` call evicts per IP version, which
 /// bounds the end events it sends at once.
 const MAX_STALE_EVICTIONS: usize = 100;
+
+/// How long an ended connection stays cached, so its leftover packets still find its verdict.
+const ENDED_RETENTION_MS: u64 = Duration::from_secs(60).as_millis() as u64;
+
+/// How long a TCP connection may see no traffic before it is evicted as stale. A TCP connection
+/// ends with its socket (the endpoint closure and resource release callouts), so this is only a
+/// fallback for a close that was missed. It is the minimum RFC 5382 (REQ-5) sets for an
+/// established connection: Windows' default TCP keepalive time (2 hours) plus 4 minutes. An idle
+/// connection is still open, and evicting one costs its owner a new decision by user space on its
+/// next packet (see the packet layer).
+const TCP_STALE_MS: u64 = Duration::from_secs((2 * 60 + 4) * 60).as_millis() as u64;
+
+/// How long a UDP flow may see no traffic before it is evicted as stale. A UDP flow ends with its
+/// socket (the resource release callout ends every flow on the socket's port), so this is a
+/// fallback for a close that was missed, and the only end of a flow an unconnected socket that
+/// serves many remotes stops using while it stays open. It is the default RFC 4787 (REQ-5c)
+/// recommends. If an evicted flow sends again, the packet layer has user space decide it anew.
+const UDP_STALE_MS: u64 = Duration::from_secs(5 * 60).as_millis() as u64;
 
 // Selects the correct per-port slot from the tcp/udp arrays.
 fn get_port<'a, T: Connection>(
@@ -111,6 +130,8 @@ fn ports_clear<T: Connection>(tcp: &PortArray<T>, udp: &PortArray<T>) {
 
 // Adds a connection to its port. If an equal one is already present, its
 // last-accessed time and bandwidth are updated instead of inserting a duplicate.
+// An equal one that has ended is replaced: a new socket reused the tuple, and the
+// ended connection's end was already reported.
 //
 // The duplicate check and the publish both run under the port write lock, so
 // concurrent adds of the same connection collapse to a single entry. This
@@ -125,42 +146,53 @@ fn add_connection<T: Connection>(tcp: &PortArray<T>, udp: &PortArray<T>, new: T)
     // Allocated before the lock is taken.
     let new = Entry::new(Box::new(new));
 
-    port.write(|entries| {
-        // If the connection is already present, fold the new observation into it instead of
-        // inserting a duplicate.
-        if let Some(entry) = entries.iter().find(|entry| entry.key == new.key) {
-            // Refresh last-accessed and accumulate bandwidth so no traffic
-            // accounting is lost. Identity, verdict and process id are left
-            // untouched — the existing connection stays authoritative.
-            entry
-                .conn
-                .set_last_accessed_time(new.conn.get_last_accessed_time());
-            entry
-                .conn
-                .get_bandwidth_usage()
-                .add_from(new.conn.get_bandwidth_usage());
-            return;
+    // The entry left over (the replaced ended one, or the unused new one) is freed after the
+    // port's lock is released.
+    let _unused: Option<Entry<T>> = port.write(|entries| {
+        let Some(entry) = entries.iter_mut().find(|entry| entry.key == new.key) else {
+            entries.push(new);
+            return None;
+        };
+        if entry.conn.has_ended() {
+            // Replaced in place, so the walk order (eviction cap, updates) is unchanged.
+            return Some(core::mem::replace(entry, new));
         }
-
-        entries.push(new);
+        // The connection is already present: fold the new observation into it instead of
+        // inserting a duplicate. Refresh last-accessed and accumulate bandwidth so no traffic
+        // accounting is lost. Identity, verdict and process id are left untouched — the
+        // existing connection stays authoritative.
+        entry
+            .conn
+            .set_last_accessed_time(new.conn.get_last_accessed_time());
+        entry
+            .conn
+            .get_bandwidth_usage()
+            .add_from(new.conn.get_bandwidth_usage());
+        Some(new)
     });
 }
 
-// Marks the connection matching `key` as ended and runs `f` on it.
+// Marks the connection matching `key` as ended and runs `f` on it, unless it had already ended
+// (then None).
 fn end_connection<T: Connection, R>(
     tcp: &PortArray<T>,
     udp: &PortArray<T>,
     key: &Key,
     f: impl FnOnce(&T) -> R,
 ) -> Option<R> {
-    with_exact(tcp, udp, key, |conn| {
-        conn.end(wdk::utils::get_monotonic_ms());
-        f(conn)
-    })
+    // An already ended connection's end was reported when it ended.
+    let now = wdk::utils::get_monotonic_ms();
+    with_exact(tcp, udp, key, |conn| conn.end(now).then(|| f(conn))).flatten()
 }
 
 // Marks every active connection on the given (protocol, port) as ended and
 // runs `f` on each, holding the port's lock shared.
+//
+// The port belongs to the socket that bound it, so its release ends that socket's connections: an
+// outbound TCP connection, and every UDP flow (a UDP socket serves all its peers, inbound ones
+// included). An accepted TCP connection (inbound) shares the listener's port without binding it
+// and outlives the listener, so the listener closing does not end it: its own endpoint closure
+// does, or, if that is missed, stale eviction.
 fn end_all_on_port<T: Connection>(
     tcp: &PortArray<T>,
     udp: &PortArray<T>,
@@ -171,11 +203,12 @@ fn end_all_on_port<T: Connection>(
     let Some(port) = get_port(tcp, udp, protocol, local_port) else {
         return;
     };
+    let is_tcp = matches!(protocol, IpProtocol::Tcp);
     let now = wdk::utils::get_monotonic_ms();
     port.read(|entries| {
         for conn in entries.iter().map(|entry| &*entry.conn) {
-            if !conn.has_ended() {
-                conn.end(now);
+            let accepted = is_tcp && matches!(conn.get_direction(), Direction::Inbound);
+            if !accepted && conn.end(now) {
                 f(conn);
             }
         }
@@ -196,45 +229,46 @@ fn ports_walk<T: Connection, F: FnMut(&T)>(
     }
 }
 
-// Removes the connections that ended over a minute ago, and evicts up to MAX_STALE_EVICTIONS
-// that saw no traffic for two minutes, running `on_stale` on each of those before it is freed,
-// holding its port's lock exclusive.
+// Removes the connections that ended over ENDED_RETENTION_MS ago, and evicts up to
+// MAX_STALE_EVICTIONS that saw no traffic for their protocol's stale window (TCP_STALE_MS,
+// UDP_STALE_MS), running `on_stale` on each of those before it is freed, holding its port's lock
+// exclusive.
 fn ports_clean_ended<T: Connection>(
     tcp: &PortArray<T>,
     udp: &PortArray<T>,
     mut on_stale: impl FnMut(&T),
 ) {
-    // Durations
-    const TWO_MINUTES: u64 = Duration::from_secs(120).as_millis() as u64;
-    const ONE_MINUTE: u64 = Duration::from_secs(60).as_millis() as u64;
-
     let now = wdk::utils::get_monotonic_ms();
     // The clock counts from boot, so it can be below these windows when the driver loads early.
     // Saturating makes the cutoff 0, which no timestamp is below: nothing is old enough yet.
-    let before_two_minutes = now.saturating_sub(TWO_MINUTES);
-    let before_one_minute = now.saturating_sub(ONE_MINUTE);
+    let ended_cutoff = now.saturating_sub(ENDED_RETENTION_MS);
 
     let mut evicted = 0;
-    for port in tcp.iter().chain(udp.iter()) {
-        if port.is_empty() {
-            continue;
+    for (ports, stale_ms) in [(tcp, TCP_STALE_MS), (udp, UDP_STALE_MS)] {
+        let stale_cutoff = now.saturating_sub(stale_ms);
+        for port in ports.iter() {
+            if port.is_empty() {
+                continue;
+            }
+            port.write(|entries| {
+                entries.retain(|entry| {
+                    let conn = &*entry.conn;
+                    if conn.has_ended() && conn.get_end_time() < ended_cutoff {
+                        return false;
+                    }
+                    // An ended connection is left to the rule above: its end was reported already.
+                    if !conn.has_ended()
+                        && evicted < MAX_STALE_EVICTIONS
+                        && conn.get_last_accessed_time() < stale_cutoff
+                    {
+                        on_stale(conn);
+                        evicted += 1;
+                        return false;
+                    }
+                    true
+                })
+            });
         }
-        port.write(|entries| {
-            entries.retain(|entry| {
-                let conn = &*entry.conn;
-                if conn.has_ended() && conn.get_end_time() < before_one_minute {
-                    return false;
-                }
-                if evicted < MAX_STALE_EVICTIONS
-                    && conn.get_last_accessed_time() < before_two_minutes
-                {
-                    on_stale(conn);
-                    evicted += 1;
-                    return false;
-                }
-                true
-            })
-        });
     }
 }
 
@@ -266,12 +300,14 @@ impl ConnectionCache {
         add_connection(&self.tcp_v6, &self.udp_v6, new);
     }
 
-    /// Marks the connection matching `key` as ended and runs `f` on it.
+    /// Marks the connection matching `key` as ended and runs `f` on it, unless it had
+    /// already ended (then None: its end was reported then).
     pub fn end_v4<R>(&self, key: Key, f: impl FnOnce(&ConnectionV4) -> R) -> Option<R> {
         end_connection(&self.tcp_v4, &self.udp_v4, &key, f)
     }
 
-    /// Marks the connection matching `key` as ended and runs `f` on it.
+    /// Marks the connection matching `key` as ended and runs `f` on it, unless it had
+    /// already ended (then None: its end was reported then).
     pub fn end_v6<R>(&self, key: Key, f: impl FnOnce(&ConnectionV6) -> R) -> Option<R> {
         end_connection(&self.tcp_v6, &self.udp_v6, &key, f)
     }
@@ -314,11 +350,14 @@ impl ConnectionCache {
         ports_clean_ended(&self.tcp_v6, &self.udp_v6, on_stale_v6);
     }
 
-    /// Fails the connection matching `key` if it is still undecided, so a verdict that arrived in
-    /// the meantime is kept.
-    pub fn fail_if_undecided(&self, key: &Key) {
+    /// Fails the connection matching `key` if it is inbound and still undecided, so a verdict that
+    /// arrived in the meantime is kept. An outbound connection is left undecided: see
+    /// `Device::resolve_unanswered`.
+    pub fn fail_if_undecided_inbound(&self, key: &Key) {
         fn fail<T: Connection>(conn: &T) {
-            conn.replace_verdict(Verdict::Undecided, Verdict::Failed);
+            if matches!(conn.get_direction(), Direction::Inbound) {
+                conn.replace_verdict(Verdict::Undecided, Verdict::Failed);
+            }
         }
         if key.is_ipv6() {
             with_exact(&self.tcp_v6, &self.udp_v6, key, fail);
@@ -328,12 +367,21 @@ impl ConnectionCache {
     }
 
     /// The verdict of the connection matching `key`, including redirect matches. Refreshes the
-    /// last-accessed time.
+    /// last-accessed time. A connection that has ended has no verdict here: the ALE layer only
+    /// classifies a flow that is open, so an ended connection's tuple seen there belongs to a new
+    /// socket reusing it, to be decided on its own. Late packets of the ended connection still
+    /// get its verdict at the packet layer (`with_connection_v4` / `_v6`).
     pub fn get_verdict(&self, key: &Key) -> Option<Verdict> {
+        fn verdict<T: Connection>(conn: &T) -> Option<Verdict> {
+            if conn.has_ended() {
+                return None;
+            }
+            Some(conn.get_verdict())
+        }
         if key.is_ipv6() {
-            with_exact_or_redirect(&self.tcp_v6, &self.udp_v6, key, Connection::get_verdict)
+            with_exact_or_redirect(&self.tcp_v6, &self.udp_v6, key, verdict)?
         } else {
-            with_exact_or_redirect(&self.tcp_v4, &self.udp_v4, key, Connection::get_verdict)
+            with_exact_or_redirect(&self.tcp_v4, &self.udp_v4, key, verdict)?
         }
     }
 

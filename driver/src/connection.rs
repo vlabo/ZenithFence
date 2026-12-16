@@ -151,8 +151,10 @@ pub trait Connection {
     fn get_direction(&self) -> Direction;
     // Returns the process id of the connection.
     fn get_process_id(&self) -> u64;
-    /// Ends the connection.
-    fn end(&self, timestamp: u64);
+    /// Ends the connection at `timestamp`, unless it has already ended. Returns true only for the
+    /// call that ended it, so its end is reported once whatever signals arrive (endpoint closure,
+    /// port release, both, on any CPU) and the first end time is kept.
+    fn end(&self, timestamp: u64) -> bool;
     /// Returns true if the connection has ended.
     fn has_ended(&self) -> bool {
         self.get_end_time() > 0
@@ -403,8 +405,11 @@ impl Connection for ConnectionV4 {
         self.direction
     }
 
-    fn end(&self, timestamp: u64) {
-        self.end_timestamp.store(timestamp, Ordering::SeqCst);
+    fn end(&self, timestamp: u64) -> bool {
+        // 0 means "not ended" (`has_ended`), so an end at clock 0 is stored as 1.
+        self.end_timestamp
+            .compare_exchange(0, timestamp.max(1), Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
     }
 
     fn get_end_time(&self) -> u64 {
@@ -603,8 +608,11 @@ impl Connection for ConnectionV6 {
         self.direction
     }
 
-    fn end(&self, timestamp: u64) {
-        self.end_timestamp.store(timestamp, Ordering::SeqCst);
+    fn end(&self, timestamp: u64) -> bool {
+        // 0 means "not ended" (`has_ended`), so an end at clock 0 is stored as 1.
+        self.end_timestamp
+            .compare_exchange(0, timestamp.max(1), Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
     }
 
     fn get_end_time(&self) -> u64 {

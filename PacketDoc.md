@@ -73,9 +73,9 @@ The logic for the packet is split in two:
 
 ### TCP or UDP protocols
 
-The packet layer will not process packets that miss a cache entry:
+For packets that miss a cache entry:
 - Incoming packet: it will forward it to the ALE layer.
-- Outgoing packet: this is treated as an invalid state since the outbound ALE layer should be the entry for these packets. In practice it means the connection is already closed and these are leftover packets, so the packet is blocked and absorbed.
+- Outgoing packet: the flow is one the cache no longer holds, usually one evicted as stale while its socket is still open (see Connection Cache). Windows does not run an established flow through the ALE layer again, so the packet layer creates an undecided cache entry (without a process id, which user space resolves from the tuple) and handles the packet as a temporary verdict: it is sent to User space, which decides the flow again. Leftover packets of a closed connection whose entry is gone take the same path.
 
 For packets with a cache entry:
 - Permanent Verdict: apply the verdict.
@@ -95,6 +95,6 @@ Every packet will be send to User space for a decision and re-injected if allowe
 It holds information for all TCP and UDP connections. Local and destination ip addresses and ports, verdict, protocol, process id
 It also holds last active time and end time.
 
-Cache entry is removed automatically 1 minute after an end state has been set or after 10 minutes of inactivity.
+Cache entry is removed automatically 1 minute after an end state has been set, or when it is stale: no traffic for 5 minutes for UDP, or for 2 hours 4 minutes for TCP. A stale entry is reported to User space as ended.
 
-End stat is set by Endpoint layers or Resource release layers.
+End stat is set by Endpoint layers or Resource release layers, when the socket closes; for UDP the resource release ends every flow on the socket's port. The stale windows are only a fallback, set to the RFC minimums for a stateful middlebox: RFC 5382 REQ-5 for TCP (Windows' default 2 hour keepalive time plus 4 minutes) and the RFC 4787 REQ-5c recommendation for UDP. For UDP the window is also the only end of a flow an unconnected socket (one that serves many remotes) stops using while it stays open. If an evicted flow sends again, the packet layer has User space decide it anew.

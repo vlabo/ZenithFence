@@ -11,8 +11,16 @@
 //! `packet`, ...), exactly like the OS would. The wire protocol never reaches
 //! Python: events are decoded by `driver_harness::sim`.
 
+// ---- Fault injection ----
+mod faults;
+// ---- end fault injection ----
 mod pipe;
 mod pumps;
+// ---- Resource accounting ----
+mod accounting;
+// ---- end resource accounting ----
+// ---- Packet shapes ----
+mod shapes;
 
 use std::collections::VecDeque;
 use std::net::IpAddr;
@@ -684,6 +692,8 @@ impl Sim {
                 "a Sim is already open in this process (the driver is a global); close it first",
             ));
         }
+        // ---- Resource accounting ----: the books cover this load only.
+        accounting::begin();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
         let (tx, rx) = mpsc::channel::<OwnerMsg>();
         let join = thread::spawn(move || {
@@ -716,6 +726,9 @@ impl Sim {
         };
         if let Some(err) = err {
             let _ = py.detach(|| join.join());
+            // ---- Fault injection ---- (a fault armed for this load must not hit the next one)
+            faults::disarm_all();
+            // ---- end fault injection ----
             OPEN.store(false, Ordering::SeqCst);
             return Err(PyRuntimeError::new_err(err));
         }
@@ -754,7 +767,7 @@ impl Sim {
         };
         // Joins can wait on pump threads that need the GIL (the tap), so
         // release it while tearing down.
-        py.detach(|| {
+        let leak_report = py.detach(|| {
             // No new agent from here on. If none connected yet, wake the
             // acceptor by connecting to ourselves; it sees `closed` and exits.
             if let Some(serving) = &serving {
@@ -788,10 +801,20 @@ impl Sim {
             }
             let _ = owner.tx.send(OwnerMsg::Close);
             let _ = owner.join.join();
+            // ---- Resource accounting ----: the driver is unloaded; whatever
+            // is still live now is a leak.
+            accounting::capture_unload_report()
         });
+        // ---- Fault injection ---- (after the unload, so faults armed for it apply)
+        faults::disarm_all();
+        // ---- end fault injection ----
         OPEN.store(false, Ordering::SeqCst);
         self.events.close();
         self.commands.close();
+        // ---- Resource accounting ---- (ZF_LEAK_REPORT=fail and the unload was not clean)
+        if let Some(text) = leak_report {
+            return Err(PyRuntimeError::new_err(text));
+        }
         Ok(())
     }
 
@@ -802,8 +825,13 @@ impl Sim {
     /// shows them in `next_event()`.
     fn send(&self, py: Python<'_>, command: &[u8]) -> PyResult<()> {
         let command = command.to_vec();
-        self.with_cmd(|conn| {
-            py.detach(|| conn.write(&command));
+        // Let go of the GIL before taking the lock, not while holding it: another thread calling
+        // into the `Sim` holds the GIL while it waits for the lock, so a GIL taken back with the
+        // lock still held would deadlock the two.
+        py.detach(|| {
+            self.with_cmd(|conn| {
+                conn.write(&command);
+            })
         })
     }
 
@@ -1049,6 +1077,29 @@ impl Sim {
         Ok(())
     }
 
+    // ---- Packet shapes ----
+    /// IP-packet-layer classify over a chain of net buffer lists, each a list
+    /// of `(bytes, data_offset)` net buffers (the bytes before the offset are
+    /// headroom: inbound, the IP header the callout retreats over). Sets the
+    /// WFP IP-header-size metadata to `ip_header_size` (0: absent), and every
+    /// list's receive checksum-offload flags to `rx_checksum`. Returns the
+    /// outcome and every net buffer's data offset after the callout. The body
+    /// is in shapes.rs.
+    #[pyo3(signature = (nbls, direction, *, ip_header_size=0, v6=None, rx_checksum=0))]
+    fn packet_list(
+        &self,
+        py: Python<'_>,
+        nbls: Vec<Vec<(Bound<'_, PyBytes>, usize)>>,
+        direction: &Bound<'_, PyAny>,
+        ip_header_size: u32,
+        v6: Option<bool>,
+        rx_checksum: u32,
+    ) -> PyResult<(CalloutOutcome, Vec<Vec<usize>>)> {
+        self.require_open()?;
+        let direction = parse_direction(direction)?;
+        shapes::packet_list(py, nbls, direction, ip_header_size, v6, rx_checksum)
+    }
+
     // ---- Inspecting the driver ---------------------------------------------
 
     /// The verdict the connection cache holds for `flow` (the agent's decision
@@ -1112,6 +1163,16 @@ impl Sim {
         Ok(())
     }
 
+    // ---- Resource accounting ----
+    /// The mock kernel's books for the loaded driver: live resources per kind,
+    /// where they were acquired, bad releases, and the driver heap. See
+    /// `_native.pyi`.
+    fn resources<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.require_open()?;
+        accounting::resources(py)
+    }
+    // ---- end resource accounting ----
+
     /// Filter-engine registration: `{"committed": bool, "callouts": [(name,
     /// layer, filter_id), ...]}`.
     fn filter_engine<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -1126,6 +1187,36 @@ impl Sim {
         out.set_item("callouts", callouts)?;
         Ok(out)
     }
+
+    // ---- Fault injection -----------------------------------------------------
+    // The same as the module-level functions in faults.rs.
+
+    /// Arm a fault on a mock kernel operation; see `zfsim.faults.fail`.
+    #[pyo3(signature = (op, *, count=None, every=None, probability=None, seed=0, skip=0, status=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn fail(
+        &self,
+        op: &str,
+        count: Option<u64>,
+        every: Option<u64>,
+        probability: Option<f64>,
+        seed: u64,
+        skip: u64,
+        status: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        faults::fail(op, count, every, probability, seed, skip, status)
+    }
+
+    /// Disarm every fault and zero the counters.
+    fn clear_faults(&self) {
+        faults::clear_faults()
+    }
+
+    /// Per operation: `{"calls", "failures", "armed"}`.
+    fn fault_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        faults::fault_stats(py)
+    }
+    // ---- end fault injection -------------------------------------------------
 }
 
 #[pymodule]
@@ -1138,7 +1229,14 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<CalloutOutcome>()?;
     m.add_class::<Injected>()?;
     m.add_function(wrap_pyfunction!(py_verdict_command, m)?)?;
+    // ---- Resource accounting ----
+    m.add_function(wrap_pyfunction!(accounting::last_unload_report, m)?)?;
+    m.add_function(wrap_pyfunction!(accounting::last_unload_problems, m)?)?;
+    m.add_function(wrap_pyfunction!(accounting::set_leak_report, m)?)?;
     m.add("FWP_ACTION_PERMIT", api::FWP_ACTION_PERMIT)?;
     m.add("FWP_ACTION_BLOCK", api::FWP_ACTION_BLOCK)?;
+    // ---- Fault injection ----
+    faults::register(m)?;
+    // ---- end fault injection ----
     Ok(())
 }

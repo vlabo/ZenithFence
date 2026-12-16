@@ -289,6 +289,19 @@ unsafe fn copy_net_buffer(
     })
 }
 
+/// The receive bits of `NDIS_TCP_IP_CHECKSUM_NET_BUFFER_LIST_INFO`
+/// (km/ndis/nblchecksum.h), as [`NetBufferList::receive_checksum_flags`] returns them: what the
+/// miniport checked of a received packet's checksums.
+pub mod rx_checksum {
+    pub const TCP_FAILED: u32 = 1 << 0;
+    pub const UDP_FAILED: u32 = 1 << 1;
+    pub const IP_FAILED: u32 = 1 << 2;
+    pub const TCP_SUCCEEDED: u32 = 1 << 3;
+    pub const UDP_SUCCEEDED: u32 = 1 << 4;
+    pub const IP_SUCCEEDED: u32 = 1 << 5;
+    pub const LOOPBACK: u32 = 1 << 6;
+}
+
 pub struct NetBufferList {
     pub(crate) nbl: *mut NET_BUFFER_LIST,
     /// The packet copy the list's MDL describes, for a list built by `clone`/`clone_as_nbl`.
@@ -303,6 +316,18 @@ impl NetBufferList {
 
     pub fn iter(&self) -> NetBufferListIter {
         NetBufferListIter(self.nbl)
+    }
+
+    /// The receive checksum-offload flags of the list ([`rx_checksum`]), 0 if none. Only
+    /// meaningful for a list on the receive path.
+    pub fn receive_checksum_flags(&self) -> u32 {
+        // SAFETY: `nbl` is null or a list valid for the classify. NetBufferListInfo[0] is
+        // TcpIpChecksumNetBufferListInfo, a ULONG of flags stored in a pointer-sized slot.
+        unsafe {
+            self.nbl
+                .as_ref()
+                .map_or(0, |nbl| nbl.NetBufferListInfo[0] as usize as u32)
+        }
     }
 
     /// Iterates over every net buffer in this list.

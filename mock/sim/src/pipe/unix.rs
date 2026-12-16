@@ -64,22 +64,25 @@ impl PipeServer {
     }
 
     /// Read one length-prefixed command frame into `buf` (agent → command
-    /// channel). Returns the byte count, or `Err` once the client disconnects or
-    /// sends a frame that doesn't fit `buf`.
+    /// channel). Returns the byte count, or `Err` once the client disconnects.
+    /// A frame longer than `buf` is cut to its start (all the driver parses of a
+    /// command) and the rest is skipped, as on the Windows pipe.
     pub fn read_message(&self, buf: &mut [u8]) -> io::Result<usize> {
         let reader = lock(&self.reader).clone().ok_or_else(not_connected)?;
         let mut reader = &*reader;
         let mut len = [0u8; 4];
         reader.read_exact(&mut len)?;
         let len = u32::from_le_bytes(len) as usize;
-        if len > buf.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("command frame of {len} bytes exceeds {}-byte buffer", buf.len()),
-            ));
+        if len <= buf.len() {
+            reader.read_exact(&mut buf[..len])?;
+            return Ok(len);
         }
-        reader.read_exact(&mut buf[..len])?;
-        Ok(len)
+        reader.read_exact(buf)?;
+        let rest = (len - buf.len()) as u64;
+        if io::copy(&mut reader.take(rest), &mut io::sink())? != rest {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(buf.len())
     }
 
     /// Force the connection closed, ending both pumps, and forget the client so
