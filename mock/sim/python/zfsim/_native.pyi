@@ -202,8 +202,8 @@ class Event:
     `kind` says which attributes are set; the others are `None`:
 
     - `"connection"`: a pended packet awaiting a verdict. `id`, `pid`,
-      `direction`, `flow`, `payload`, `payload_layer`. The agent answers with
-      a `Verdict` command for `id`.
+      `direction`, `flow`, `interface_index`, `payload`, `payload_layer`. The
+      agent answers with a `Verdict` command for `id`.
     - `"connection_end"`: `pid`, `direction`, `flow`, byte/packet counters.
     - `"connection_update"`: `flow`, byte/packet counters.
     - `"update_end"`: end of a connections-update batch. `timestamp`.
@@ -227,6 +227,10 @@ class Event:
     def direction(self) -> Literal["outbound", "inbound", "unknown"] | None: ...
     @property
     def flow(self) -> Flow | None: ...
+    @property
+    def interface_index(self) -> int | None:
+        """The interface the packet goes out of / came in on, as the classify
+        reported it (`"connection"` events)."""
     @property
     def payload_layer(self) -> int | None: ...
     @property
@@ -391,18 +395,35 @@ class Sim:
     # ---- Injecting traffic (the "OS" side) -----------------------------------
 
     def ale_connect(
-        self, flow: Flow, *, pid: int = 0, reauth: bool = False, payload: bytes | None = None
+        self,
+        flow: Flow,
+        *,
+        pid: int = 0,
+        reauth: bool = False,
+        payload: bytes | None = None,
+        interface: int = 0,
     ) -> CalloutOutcome:
         """ALE outbound-connect classify: the first packet of a new outbound
         flow. A new flow pends (`absorb`) until the agent decides. `payload`
-        rides the pended packet to the agent."""
+        rides the pended packet to the agent. `interface` is the interface index
+        the classify reports."""
     def ale_accept(
-        self, flow: Flow, *, pid: int = 0, reauth: bool = False, payload: bytes | None = None
+        self,
+        flow: Flow,
+        *,
+        pid: int = 0,
+        reauth: bool = False,
+        payload: bytes | None = None,
+        interface: int = 0,
     ) -> CalloutOutcome:
-        """ALE inbound-accept classify."""
-    def packet(self, flow: Flow, direction: _Direction, payload: bytes | None = None) -> CalloutOutcome:
+        """ALE inbound-accept classify. `interface` is the interface index the
+        classify reports."""
+    def packet(
+        self, flow: Flow, direction: _Direction, payload: bytes | None = None, *, interface: int = 0
+    ) -> CalloutOutcome:
         """IP-packet-layer classify for a packet built around `payload` (IP and
-        TCP/UDP headers are generated)."""
+        TCP/UDP headers are generated). `interface` is the interface index the
+        classify reports."""
     def packet_bytes(
         self, data: bytes, direction: _Direction, *, injected_by_self: bool = False
     ) -> CalloutOutcome:

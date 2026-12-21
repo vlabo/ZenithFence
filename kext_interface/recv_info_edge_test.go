@@ -50,7 +50,7 @@ var (
 	ip6Remote  = [16]byte{0x26, 0x06, 0x47, 0x00, 14: 0x11, 15: 0x11}
 	testLoad   = []byte("payload \x00\xff bytes")
 	connV4Data = le(uint64(0x0102030405060708), uint64(4242), uint8(1), uint8(17), ip4Local[:], ip4Remote[:],
-		uint16(50000), uint16(53), uint8(4), uint32(len(testLoad)), testLoad)
+		uint16(50000), uint16(53), uint32(17), uint8(4), uint32(len(testLoad)), testLoad)
 )
 
 // One frame per info type, with values that differ per field so a swapped or misread field
@@ -60,7 +60,7 @@ func exampleFrames() map[string][]byte {
 	return map[string][]byte{
 		"log":       frame(infoLogLine, append([]byte{SeverityError}, "driver\\src\\device.rs:1 an error"...)),
 		"connV4":    frame(infoConnectionIpv4, connV4Data),
-		"connV6":    frame(infoConnectionIpv6, le(uint64(math.MaxUint64), uint64(7), uint8(0), uint8(6), ip6Local[:], ip6Remote[:], uint16(50001), uint16(443), uint8(3), uint32(0))),
+		"connV6":    frame(infoConnectionIpv6, le(uint64(math.MaxUint64), uint64(7), uint8(0), uint8(6), ip6Local[:], ip6Remote[:], uint16(50001), uint16(443), uint32(0x01020304), uint8(3), uint32(0))),
 		"endV4":     frame(infoConnectionEndEventV4, append(le(uint64(99), uint8(1), uint8(6), ip4Local[:], ip4Remote[:], uint16(1), uint16(2)), counters...)),
 		"endV6":     frame(infoConnectionEndEventV6, append(le(uint64(98), uint8(0), uint8(17), ip6Local[:], ip6Remote[:], uint16(3), uint16(4)), counters...)),
 		"updateV4":  frame(infoConnectionUpdateEventV4, append(le(uint8(6), ip4Local[:], ip4Remote[:], uint16(5), uint16(6)), counters...)),
@@ -87,13 +87,13 @@ func TestRecvInfoMatchesInfoRsLayout(t *testing.T) {
 	}
 	v4 := parse("connV4").(*ConnectionV4)
 	want4 := connectionV4Internal{Id: 0x0102030405060708, ProcessId: 4242, Direction: 1, Protocol: 17,
-		LocalIp: ip4Local, RemoteIp: ip4Remote, LocalPort: 50000, RemotePort: 53, PayloadLayer: 4}
+		LocalIp: ip4Local, RemoteIp: ip4Remote, LocalPort: 50000, RemotePort: 53, InterfaceIndex: 17, PayloadLayer: 4}
 	if v4.connectionV4Internal != want4 || !bytes.Equal(v4.Payload, testLoad) || v4.IsInfoOnly() {
 		t.Errorf("connV4 = %+v payload %q, want %+v payload %q", v4.connectionV4Internal, v4.Payload, want4, testLoad)
 	}
 	v6 := parse("connV6").(*ConnectionV6)
 	want6 := connectionV6Internal{Id: math.MaxUint64, ProcessId: 7, Direction: 0, Protocol: 6,
-		LocalIp: ip6Local, RemoteIp: ip6Remote, LocalPort: 50001, RemotePort: 443, PayloadLayer: 3}
+		LocalIp: ip6Local, RemoteIp: ip6Remote, LocalPort: 50001, RemotePort: 443, InterfaceIndex: 0x01020304, PayloadLayer: 3}
 	if v6.connectionV6Internal != want6 || len(v6.Payload) != 0 || !v6.IsInfoOnly() {
 		t.Errorf("connV6 = %+v payload %v, want %+v and no payload", v6.connectionV6Internal, v6.Payload, want6)
 	}
@@ -123,8 +123,8 @@ func TestStructSizesMatchInfoRs(t *testing.T) {
 		got  int
 		want int
 	}{
-		{"connectionV4Internal (+ payload_len u32)", binary.Size(connectionV4Internal{}) + 4, 8 + 8 + 1 + 1 + 4 + 4 + 2 + 2 + 1 + 4},
-		{"connectionV6Internal (+ payload_len u32)", binary.Size(connectionV6Internal{}) + 4, 8 + 8 + 1 + 1 + 16 + 16 + 2 + 2 + 1 + 4},
+		{"connectionV4Internal (+ payload_len u32)", binary.Size(connectionV4Internal{}) + 4, 8 + 8 + 1 + 1 + 4 + 4 + 2 + 2 + 4 + 1 + 4},
+		{"connectionV6Internal (+ payload_len u32)", binary.Size(connectionV6Internal{}) + 4, 8 + 8 + 1 + 1 + 16 + 16 + 2 + 2 + 4 + 1 + 4},
 		{"ConnectionEndV4", binary.Size(ConnectionEndV4{}), 8 + 1 + 1 + 4 + 4 + 2 + 2 + 4*8},
 		{"ConnectionEndV6", binary.Size(ConnectionEndV6{}), 8 + 1 + 1 + 16 + 16 + 2 + 2 + 4*8},
 		{"ConnectionUpdateV4", binary.Size(ConnectionUpdateV4{}), 1 + 4 + 4 + 2 + 2 + 4*8},
@@ -269,7 +269,7 @@ func TestLogLineEdges(t *testing.T) {
 // is what keeps the stream in sync); the next frame still parses.
 func TestConnectionPayloadLongerThanFrame(t *testing.T) {
 	data := append([]byte(nil), connV4Data...)
-	binary.LittleEndian.PutUint32(data[31:35], uint32(len(testLoad)+1))
+	binary.LittleEndian.PutUint32(data[35:39], uint32(len(testLoad)+1)) // payload_len
 	reader := bytes.NewReader(append(frame(infoConnectionIpv4, data), exampleFrames()["updateEnd"]...))
 	if info, err := RecvInfo(reader); err == nil {
 		t.Errorf("payload_len past the frame parsed as %#v", info)

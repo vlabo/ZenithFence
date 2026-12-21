@@ -35,15 +35,16 @@ func TestRustInfoFile(t *testing.T) {
 			t.Logf("ConnectionV4: %+v\n", v)
 			expected := ConnectionV4{
 				connectionV4Internal: connectionV4Internal{
-					Id:           1,
-					ProcessId:    2,
-					Direction:    3,
-					Protocol:     4,
-					LocalIp:      [4]byte{1, 2, 3, 4},
-					RemoteIp:     [4]byte{2, 3, 4, 5},
-					LocalPort:    5,
-					RemotePort:   6,
-					PayloadLayer: 7,
+					Id:             1,
+					ProcessId:      2,
+					Direction:      3,
+					Protocol:       4,
+					LocalIp:        [4]byte{1, 2, 3, 4},
+					RemoteIp:       [4]byte{2, 3, 4, 5},
+					LocalPort:      5,
+					RemotePort:     6,
+					InterfaceIndex: 8,
+					PayloadLayer:   7,
 				},
 				Payload: []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10},
 			}
@@ -55,15 +56,16 @@ func TestRustInfoFile(t *testing.T) {
 			t.Logf("ConnectionV6: %+v\n", v)
 			expected := ConnectionV6{
 				connectionV6Internal: connectionV6Internal{
-					Id:           1,
-					ProcessId:    2,
-					Direction:    3,
-					Protocol:     4,
-					LocalIp:      [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
-					RemoteIp:     [16]byte{2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17},
-					LocalPort:    5,
-					RemotePort:   6,
-					PayloadLayer: 7,
+					Id:             1,
+					ProcessId:      2,
+					Direction:      3,
+					Protocol:       4,
+					LocalIp:        [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+					RemoteIp:       [16]byte{2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17},
+					LocalPort:      5,
+					RemotePort:     6,
+					InterfaceIndex: 8,
+					PayloadLayer:   7,
 				},
 				Payload: []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10},
 			}

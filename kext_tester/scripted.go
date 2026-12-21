@@ -83,16 +83,18 @@ func infoFields(info kext_interface.Info) (string, map[string]any) {
 			"id": v.Id, "process_id": v.ProcessId, "direction": v.Direction, "protocol": v.Protocol,
 			"local_ip": hexIP4(v.LocalIp), "remote_ip": hexIP4(v.RemoteIp),
 			"local_ip_text": net.IP(v.LocalIp[:]).String(), "remote_ip_text": net.IP(v.RemoteIp[:]).String(),
-			"local_port": v.LocalPort, "remote_port": v.RemotePort, "payload_layer": v.PayloadLayer,
-			"payload_len": len(v.Payload), "payload": hex.EncodeToString(v.Payload), "info_only": v.IsInfoOnly(),
+			"local_port": v.LocalPort, "remote_port": v.RemotePort, "interface_index": v.InterfaceIndex,
+			"payload_layer": v.PayloadLayer,
+			"payload_len":   len(v.Payload), "payload": hex.EncodeToString(v.Payload), "info_only": v.IsInfoOnly(),
 		}
 	case *kext_interface.ConnectionV6:
 		return "ConnectionV6", map[string]any{
 			"id": v.Id, "process_id": v.ProcessId, "direction": v.Direction, "protocol": v.Protocol,
 			"local_ip": hexIP16(v.LocalIp), "remote_ip": hexIP16(v.RemoteIp),
 			"local_ip_text": net.IP(v.LocalIp[:]).String(), "remote_ip_text": net.IP(v.RemoteIp[:]).String(),
-			"local_port": v.LocalPort, "remote_port": v.RemotePort, "payload_layer": v.PayloadLayer,
-			"payload_len": len(v.Payload), "payload": hex.EncodeToString(v.Payload), "info_only": v.IsInfoOnly(),
+			"local_port": v.LocalPort, "remote_port": v.RemotePort, "interface_index": v.InterfaceIndex,
+			"payload_layer": v.PayloadLayer,
+			"payload_len":   len(v.Payload), "payload": hex.EncodeToString(v.Payload), "info_only": v.IsInfoOnly(),
 		}
 	case *kext_interface.ConnectionEndV4:
 		return "ConnectionEndV4", map[string]any{

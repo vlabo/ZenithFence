@@ -130,6 +130,7 @@ fn generate_info_diff_file() {
                     b4(i, 5),
                     diff_mix(i, 6) as u16,
                     diff_mix(i, 7) as u16,
+                    diff_mix(i, 10) as u32,
                     diff_mix(i, 8) as u8,
                     &payload,
                 )
@@ -145,6 +146,7 @@ fn generate_info_diff_file() {
                     b16(i, 5),
                     diff_mix(i, 6) as u16,
                     diff_mix(i, 7) as u16,
+                    diff_mix(i, 10) as u32,
                     diff_mix(i, 8) as u8,
                     &payload,
                 )

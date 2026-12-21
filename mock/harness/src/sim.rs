@@ -102,6 +102,7 @@ impl Event {
                 let process_id = r.u64()?;
                 let direction = r.u8()?;
                 let tuple = r.tuple(v6)?;
+                let interface_index = r.u32()?;
                 let payload_layer = r.u8()?;
                 let len = r.u32()? as usize;
                 Info::Connection {
@@ -109,6 +110,7 @@ impl Event {
                     process_id,
                     direction,
                     tuple,
+                    interface_index,
                     payload_layer,
                     payload: r.take(len)?.to_vec(),
                 }
@@ -159,6 +161,8 @@ pub enum Info {
         process_id: u64,
         direction: u8,
         tuple: InfoTuple,
+        /// The interface the packet goes out of / came in on, as the classify reported it.
+        interface_index: u32,
         payload_layer: u8,
         payload: Vec<u8>,
     },

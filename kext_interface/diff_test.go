@@ -200,7 +200,7 @@ func TestInfoDiffFile(t *testing.T) {
 				v.Direction != uint8(diffMix(i, 2)) || v.Protocol != uint8(diffMix(i, 3)) ||
 				v.LocalIp != diffB4(i, 4) || v.RemoteIp != diffB4(i, 5) ||
 				v.LocalPort != uint16(diffMix(i, 6)) || v.RemotePort != uint16(diffMix(i, 7)) ||
-				v.PayloadLayer != uint8(diffMix(i, 8)) {
+				v.InterfaceIndex != uint32(diffMix(i, 10)) || v.PayloadLayer != uint8(diffMix(i, 8)) {
 				t.Fatalf("record %d ConnectionV4 header mismatch: %+v", i, v)
 			}
 			checkPayload(t, i, v.Payload)
@@ -213,7 +213,7 @@ func TestInfoDiffFile(t *testing.T) {
 				v.Direction != uint8(diffMix(i, 2)) || v.Protocol != uint8(diffMix(i, 3)) ||
 				v.LocalIp != diffB16(i, 4) || v.RemoteIp != diffB16(i, 5) ||
 				v.LocalPort != uint16(diffMix(i, 6)) || v.RemotePort != uint16(diffMix(i, 7)) ||
-				v.PayloadLayer != uint8(diffMix(i, 8)) {
+				v.InterfaceIndex != uint32(diffMix(i, 10)) || v.PayloadLayer != uint8(diffMix(i, 8)) {
 				t.Fatalf("record %d ConnectionV6 header mismatch: %+v", i, v)
 			}
 			checkPayload(t, i, v.Payload)

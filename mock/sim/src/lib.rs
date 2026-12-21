@@ -358,6 +358,14 @@ impl Event {
     fn flow(&self) -> Option<Flow> {
         self.tuple().map(|t| Flow(*t))
     }
+    /// The interface the packet goes out of / came in on (`"connection"` events).
+    #[getter]
+    fn interface_index(&self) -> Option<u32> {
+        match &self.info {
+            Some(Info::Connection { interface_index, .. }) => Some(*interface_index),
+            _ => None,
+        }
+    }
     #[getter]
     fn payload_layer(&self) -> Option<u8> {
         match &self.info {
@@ -963,7 +971,8 @@ impl Sim {
     // ---- Injecting traffic (the "OS" side) ---------------------------------
 
     /// ALE outbound-connect classify (the first packet of a new outbound flow).
-    #[pyo3(signature = (flow, *, pid=0, reauth=false, payload=None))]
+    /// `interface` is the interface index the classify reports.
+    #[pyo3(signature = (flow, *, pid=0, reauth=false, payload=None, interface=0))]
     fn ale_connect(
         &self,
         py: Python<'_>,
@@ -971,20 +980,21 @@ impl Sim {
         pid: u64,
         reauth: bool,
         payload: Option<&[u8]>,
+        interface: u32,
     ) -> PyResult<CalloutOutcome> {
         self.require_open()?;
         let payload = payload.unwrap_or_default().to_vec();
         Ok(py
             .detach(|| match (flow.v4(), flow.v6()) {
-                (Some(spec), _) => api::ale_connect_v4(spec, reauth, pid, &payload),
-                (_, Some(spec)) => api::ale_connect_v6(spec, reauth, pid, &payload),
+                (Some(spec), _) => api::ale_connect_v4(spec, reauth, pid, interface, &payload),
+                (_, Some(spec)) => api::ale_connect_v6(spec, reauth, pid, interface, &payload),
                 _ => unreachable!("Flow families are checked at construction"),
             })
             .into())
     }
 
-    /// ALE inbound-accept classify.
-    #[pyo3(signature = (flow, *, pid=0, reauth=false, payload=None))]
+    /// ALE inbound-accept classify. `interface` is the interface index the classify reports.
+    #[pyo3(signature = (flow, *, pid=0, reauth=false, payload=None, interface=0))]
     fn ale_accept(
         &self,
         py: Python<'_>,
@@ -992,35 +1002,38 @@ impl Sim {
         pid: u64,
         reauth: bool,
         payload: Option<&[u8]>,
+        interface: u32,
     ) -> PyResult<CalloutOutcome> {
         self.require_open()?;
         let payload = payload.unwrap_or_default().to_vec();
         Ok(py
             .detach(|| match (flow.v4(), flow.v6()) {
-                (Some(spec), _) => api::ale_accept_v4(spec, reauth, pid, &payload),
-                (_, Some(spec)) => api::ale_accept_v6(spec, reauth, pid, &payload),
+                (Some(spec), _) => api::ale_accept_v4(spec, reauth, pid, interface, &payload),
+                (_, Some(spec)) => api::ale_accept_v6(spec, reauth, pid, interface, &payload),
                 _ => unreachable!("Flow families are checked at construction"),
             })
             .into())
     }
 
     /// IP-packet-layer classify for a structured packet around `payload`.
-    /// `direction` is `"outbound"` / `"inbound"`.
-    #[pyo3(signature = (flow, direction, payload=None))]
+    /// `direction` is `"outbound"` / `"inbound"`. `interface` is the interface index the
+    /// classify reports.
+    #[pyo3(signature = (flow, direction, payload=None, *, interface=0))]
     fn packet(
         &self,
         py: Python<'_>,
         flow: &Flow,
         direction: &Bound<'_, PyAny>,
         payload: Option<&[u8]>,
+        interface: u32,
     ) -> PyResult<CalloutOutcome> {
         self.require_open()?;
         let direction = parse_direction(direction)?;
         let payload = payload.unwrap_or_default().to_vec();
         Ok(py
             .detach(|| match (flow.v4(), flow.v6()) {
-                (Some(spec), _) => api::packet_v4(spec, direction, &payload),
-                (_, Some(spec)) => api::packet_v6(spec, direction, &payload),
+                (Some(spec), _) => api::packet_v4(spec, direction, interface, &payload),
+                (_, Some(spec)) => api::packet_v6(spec, direction, interface, &payload),
                 _ => unreachable!("Flow families are checked at construction"),
             })
             .into())

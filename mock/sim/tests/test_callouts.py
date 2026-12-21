@@ -107,6 +107,55 @@ class InfoOnlyTests(unittest.TestCase):
             self.assertEqual((info.id, info.pid, info.direction), (PACKET_MISSING_ID, 31, "inbound"))
 
 
+class InterfaceTests(unittest.TestCase):
+    """Every connection event carries the interface index of the classify that raised it: the
+    interface the packet goes out of, or came in on."""
+
+    def test_pended_ale_connections(self):
+        for flow, accept in [
+            (Flow("tcp", "10.0.0.5", 50000, "93.184.215.14", 443), False),
+            (Flow("udp", "fd00::5", 50001, "2606:4700::1111", 53), False),
+            (Flow("tcp", "10.0.0.5", 443, "93.184.215.14", 50002), True),
+            (Flow("udp", "fd00::5", 4000, "2606:4700::1111", 50003), True),
+        ]:
+            with self.subTest(flow=flow, accept=accept), attached(holding) as (sim, _agent):
+                call = sim.ale_accept if accept else sim.ale_connect
+                self.assertTrue(call(flow, pid=3, payload=b"x", interface=7).absorb)
+                asked = wait_event(sim, lambda e: e.kind == "connection")
+                assert asked is not None
+                self.assertNotEqual(asked.id, PACKET_MISSING_ID)
+                self.assertEqual((asked.flow, asked.interface_index), (flow, 7))
+
+    def test_info_only_events(self):
+        with attached(holding) as (sim, _agent):
+            reauthorized = Flow("tcp", "10.0.0.5", 50000, "93.184.215.14", 443)
+            self.assertEqual(outcome_name(sim.ale_connect(reauthorized, pid=1, reauth=True, interface=11)), "permit")
+            loopback = Flow("tcp", "127.0.0.1", 8080, "127.0.0.1", 50000)
+            self.assertEqual(outcome_name(sim.ale_accept(loopback, pid=2, interface=1)), "permit")
+            events = connections(drain_events(sim))
+            self.assertEqual(
+                [(e.id, e.flow, e.interface_index) for e in events],
+                [(PACKET_MISSING_ID, reauthorized, 11), (PACKET_MISSING_ID, loopback, 1)],
+            )
+
+    def test_packet_layer_reports_its_own_interface(self):
+        with attached(holding) as (sim, _agent):
+            # ALE reported the connection on one interface; the packet layer reports the interface
+            # each held packet actually goes out of.
+            flow = Flow("tcp", "10.0.0.5", 50000, "93.184.215.14", 443)
+            sim.ale_connect(flow, pid=1, reauth=True, interface=11)
+            self.assertEqual(outcome_name(sim.packet(flow, "outbound", b"data", interface=12)), "absorb")
+            icmp = Flow("icmp", "10.0.0.5", 0, "10.0.0.1", 0)
+            self.assertEqual(outcome_name(sim.packet(icmp, "inbound", b"\x00\x00\x00\x00", interface=13)), "absorb")
+            icmp6 = Flow("icmpv6", "fd00::5", 0, "fd00::1", 0)
+            self.assertEqual(outcome_name(sim.packet(icmp6, "outbound", b"\x80\x00\x00\x00", interface=14)), "absorb")
+            events = connections(drain_events(sim))
+            self.assertEqual(
+                [(e.flow, e.payload_layer, e.interface_index) for e in events],
+                [(flow, TRANSPORT, 11), (flow, NETWORK, 12), (icmp, NETWORK, 13), (icmp6, NETWORK, 14)],
+            )
+
+
 class InboundTests(unittest.TestCase):
     def test_inbound_packet_ahead_of_ale_goes_on_to_ale(self):
         # Inbound, the packet layer runs before ALE: a packet of a connection it does not know is

@@ -220,6 +220,9 @@ macro_rules! connection_info_event {
             pub remote_ip: $ip,
             pub local_port: u16,
             pub remote_port: u16,
+            /// The index (`IF_INDEX`) of the network interface the packet goes out of or came in
+            /// on. 0 if not known.
+            pub interface_index: u32,
             pub payload_layer: u8,
             pub payload_len: u32,
         }
@@ -234,6 +237,7 @@ macro_rules! connection_info_event {
                 + size_of::<$ip>() // remote_ip
                 + size_of::<u16>() // local_port
                 + size_of::<u16>() // remote_port
+                + size_of::<u32>() // interface_index
                 + size_of::<u8>() // payload_layer
                 + size_of::<u32>(); // payload_len
 
@@ -256,6 +260,7 @@ macro_rules! connection_info_event {
                 push_bytes!(sink, self.remote_ip);
                 push_bytes!(sink, self.local_port);
                 push_bytes!(sink, self.remote_port);
+                push_bytes!(sink, self.interface_index);
                 push_bytes!(sink, self.payload_layer);
                 push_bytes!(sink, self.payload_len);
                 if payload.len() == payload_len {
@@ -401,6 +406,7 @@ pub fn connection_info_v4(
     remote_ip: [u8; 4],
     local_port: u16,
     remote_port: u16,
+    interface_index: u32,
     payload_layer: u8,
     payload: &[u8],
 ) -> Info {
@@ -413,6 +419,7 @@ pub fn connection_info_v4(
         remote_ip,
         local_port,
         remote_port,
+        interface_index,
         payload_layer,
         payload_len: payload.len() as u32,
     }
@@ -429,6 +436,7 @@ pub fn connection_info_v6(
     remote_ip: [u8; 16],
     local_port: u16,
     remote_port: u16,
+    interface_index: u32,
     payload_layer: u8,
     payload: &[u8],
 ) -> Info {
@@ -441,6 +449,7 @@ pub fn connection_info_v6(
         remote_ip,
         local_port,
         remote_port,
+        interface_index,
         payload_layer,
         payload_len: payload.len() as u32,
     }
@@ -600,6 +609,7 @@ fn writer_resumes_events() {
         remote_ip: [9; 16],
         local_port: 80,
         remote_port: 443,
+        interface_index: 12,
         payload_layer: 3,
         payload_len: payload.len() as u32,
     };
@@ -695,6 +705,7 @@ fn generate_test_info_file() -> Result<(), std::io::Error> {
                     [2, 3, 4, 5],
                     5,
                     6,
+                    8,
                     7,
                     &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
                 );
@@ -711,6 +722,7 @@ fn generate_test_info_file() -> Result<(), std::io::Error> {
                     [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
                     5,
                     6,
+                    8,
                     7,
                     &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
                 );

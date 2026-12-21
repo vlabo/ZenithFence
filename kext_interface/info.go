@@ -38,15 +38,19 @@ type LogLine struct {
 }
 
 type connectionV4Internal struct {
-	Id           uint64
-	ProcessId    uint64
-	Direction    byte
-	Protocol     byte
-	LocalIp      [4]byte
-	RemoteIp     [4]byte
-	LocalPort    uint16
-	RemotePort   uint16
-	PayloadLayer uint8
+	Id         uint64
+	ProcessId  uint64
+	Direction  byte
+	Protocol   byte
+	LocalIp    [4]byte
+	RemoteIp   [4]byte
+	LocalPort  uint16
+	RemotePort uint16
+	// InterfaceIndex is the index (IF_INDEX) of the network interface the
+	// packet goes out of (outbound) or came in on (inbound): the Index of
+	// net.InterfaceByIndex. 0 if the kext does not know it.
+	InterfaceIndex uint32
+	PayloadLayer   uint8
 }
 
 type ConnectionV4 struct {
@@ -62,7 +66,8 @@ func (c *ConnectionV4) Compare(other *ConnectionV4) bool {
 		c.LocalIp == other.LocalIp &&
 		c.RemoteIp == other.RemoteIp &&
 		c.LocalPort == other.LocalPort &&
-		c.RemotePort == other.RemotePort
+		c.RemotePort == other.RemotePort &&
+		c.InterfaceIndex == other.InterfaceIndex
 }
 
 func (c *ConnectionV4) IsInfoOnly() bool {
@@ -70,15 +75,19 @@ func (c *ConnectionV4) IsInfoOnly() bool {
 }
 
 type connectionV6Internal struct {
-	Id           uint64
-	ProcessId    uint64
-	Direction    byte
-	Protocol     byte
-	LocalIp      [16]byte
-	RemoteIp     [16]byte
-	LocalPort    uint16
-	RemotePort   uint16
-	PayloadLayer uint8
+	Id         uint64
+	ProcessId  uint64
+	Direction  byte
+	Protocol   byte
+	LocalIp    [16]byte
+	RemoteIp   [16]byte
+	LocalPort  uint16
+	RemotePort uint16
+	// InterfaceIndex is the index (IF_INDEX) of the network interface the
+	// packet goes out of (outbound) or came in on (inbound): the Index of
+	// net.InterfaceByIndex. 0 if the kext does not know it.
+	InterfaceIndex uint32
+	PayloadLayer   uint8
 }
 
 type ConnectionV6 struct {
@@ -94,7 +103,8 @@ func (c ConnectionV6) Compare(other *ConnectionV6) bool {
 		c.LocalIp == other.LocalIp &&
 		c.RemoteIp == other.RemoteIp &&
 		c.LocalPort == other.LocalPort &&
-		c.RemotePort == other.RemotePort
+		c.RemotePort == other.RemotePort &&
+		c.InterfaceIndex == other.InterfaceIndex
 }
 
 func (c *ConnectionV6) IsInfoOnly() bool {

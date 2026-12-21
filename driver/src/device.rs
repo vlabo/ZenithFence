@@ -154,18 +154,24 @@ impl Device {
     }
 
     /// Hands a captured packet to user space: into the packet cache to wait for its verdict, and
-    /// its event into the event queue. Callable at DISPATCH_LEVEL.
+    /// its event into the event queue. `interface_index` is the interface the packet goes out of
+    /// or came in on, reported in the event. Callable at DISPATCH_LEVEL.
     pub fn queue_packet(
         &self,
         key: Key,
         packet: Packet,
         process_id: u64,
         direction: Direction,
+        interface_index: u32,
         ale_layer: bool,
     ) {
-        let (id, info) = self
-            .packet_cache
-            .push((key, packet), process_id, direction, ale_layer);
+        let (id, info) = self.packet_cache.push(
+            (key, packet),
+            process_id,
+            direction,
+            interface_index,
+            ale_layer,
+        );
 
         // Without an event (no address to report) user space never hears of the packet. A copy from
         // the packet layer never expires, so it is dropped here. A pended ALE operation is left to
