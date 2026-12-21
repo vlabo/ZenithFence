@@ -33,9 +33,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       # `just test` runs:
-      #   - kext-interface-gen   (regenerate Go command fixture)
-      #   - test-protocol        (Rust protocol parsers + bounds regression tests)
-      #   - test-kext-interface  (Go <-> Rust differential on the .bin fixtures)
+      #   - test-protocol        (Rust protocol serializer/parser, incl. its half of the wire test)
+      #   - test-kext-interface  (Go parser/serializer, incl. its half of the wire test)
       #   - test-driver          (the driver's own unit tests, over the mock WDK)
       # None of these need the WDK / a kernel.
       - name: Run tests

@@ -4,6 +4,6 @@ extern crate alloc;
 pub mod command;
 pub mod info;
 
-// Cross-language (Rust<->Go) differential tests of the wire format.
+// Rust and Go agree on the wire format (with kext_interface/wire_test.go).
 #[cfg(test)]
-mod difftest;
+mod wire_test;

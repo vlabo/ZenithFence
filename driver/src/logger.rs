@@ -1,7 +1,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
-use protocol::info::{Info, Severity};
+use protocol::info::{LogLine, Severity};
 
 pub const LOG_LEVEL: u8 = Severity::Error as u8;
 
@@ -9,7 +9,7 @@ pub const MAX_LOG_LINE_SIZE: usize = 150;
 const SIZE_OF_LOG_LINE_BUFFER: usize = 1024;
 /// The ring of undelivered lines. A slot owns its line while its pointer is non-null; whoever swaps
 /// the pointer out (`flush`, or an `add_line` that wraps onto the slot) frees or delivers it.
-static LOG_LINES: [AtomicPtr<Info>; SIZE_OF_LOG_LINE_BUFFER] =
+static LOG_LINES: [AtomicPtr<LogLine>; SIZE_OF_LOG_LINE_BUFFER] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; SIZE_OF_LOG_LINE_BUFFER];
 /// The oldest slot that may hold a line no flush has taken yet.
 static START_INDEX: AtomicUsize = AtomicUsize::new(0);
@@ -19,7 +19,7 @@ static END_INDEX: AtomicUsize = AtomicUsize::new(0);
 /// being stored, not one another flush just took.
 static FLUSHING: AtomicBool = AtomicBool::new(false);
 
-pub fn add_line(log_line: Info) {
+pub fn add_line(log_line: LogLine) {
     // Allocated before the slot is reserved, so it is stored right after.
     let line = Box::into_raw(Box::new(log_line));
     let index = END_INDEX.fetch_add(1, Ordering::SeqCst) % SIZE_OF_LOG_LINE_BUFFER;
@@ -32,7 +32,7 @@ pub fn add_line(log_line: Info) {
 
 /// Takes the lines added since the last flush, oldest first. Empty if another flush is running:
 /// the lines go out with that one.
-pub fn flush() -> Vec<Info> {
+pub fn flush() -> Vec<LogLine> {
     let mut vec = Vec::new();
     if FLUSHING.swap(true, Ordering::SeqCst) {
         return vec;
@@ -44,7 +44,8 @@ pub fn flush() -> Vec<Info> {
         .max(end_index.saturating_sub(SIZE_OF_LOG_LINE_BUFFER));
     let mut next_start = end_index;
     for i in start_index..end_index {
-        let ptr = LOG_LINES[i % SIZE_OF_LOG_LINE_BUFFER].swap(core::ptr::null_mut(), Ordering::SeqCst);
+        let ptr =
+            LOG_LINES[i % SIZE_OF_LOG_LINE_BUFFER].swap(core::ptr::null_mut(), Ordering::SeqCst);
         if ptr.is_null() {
             // Reserved but not stored yet: the next flush looks at it again, so a line stored late
             // is not skipped.
@@ -73,7 +74,7 @@ macro_rules! log_internal {
 macro_rules! crit {
     ($($arg:tt)*) => ({
         if protocol::info::Severity::Critical as u8 >= $crate::logger::LOG_LEVEL {
-            let mut log_line = protocol::info::log_line(protocol::info::Severity::Critical, $crate::logger::MAX_LOG_LINE_SIZE);
+            let mut log_line = protocol::info::LogLine::new(protocol::info::Severity::Critical, $crate::logger::MAX_LOG_LINE_SIZE);
             $crate::log_internal!(log_line, $($arg)*);
         }
     });
@@ -83,7 +84,7 @@ macro_rules! crit {
 macro_rules! err {
     ($($arg:tt)*) => ({
         if protocol::info::Severity::Error as u8 >= $crate::logger::LOG_LEVEL {
-            let mut log_line = protocol::info::log_line(protocol::info::Severity::Error, $crate::logger::MAX_LOG_LINE_SIZE);
+            let mut log_line = protocol::info::LogLine::new(protocol::info::Severity::Error, $crate::logger::MAX_LOG_LINE_SIZE);
             $crate::log_internal!(log_line, $($arg)*);
         }
     });
@@ -93,7 +94,7 @@ macro_rules! err {
 macro_rules! warn {
     ($($arg:tt)*) => ({
         if protocol::info::Severity::Warning as u8 >= $crate::logger::LOG_LEVEL {
-            let mut log_line = protocol::info::log_line(protocol::info::Severity::Warning, $crate::logger::MAX_LOG_LINE_SIZE);
+            let mut log_line = protocol::info::LogLine::new(protocol::info::Severity::Warning, $crate::logger::MAX_LOG_LINE_SIZE);
             $crate::log_internal!(log_line, $($arg)*);
         }
     });
@@ -103,7 +104,7 @@ macro_rules! warn {
 macro_rules! dbg {
     ($($arg:tt)*) => ({
         if protocol::info::Severity::Debug as u8 >= $crate::logger::LOG_LEVEL {
-            let mut log_line = protocol::info::log_line(protocol::info::Severity::Debug, $crate::logger::MAX_LOG_LINE_SIZE);
+            let mut log_line = protocol::info::LogLine::new(protocol::info::Severity::Debug, $crate::logger::MAX_LOG_LINE_SIZE);
             $crate::log_internal!(log_line, $($arg)*);
         }
     });
@@ -113,7 +114,7 @@ macro_rules! dbg {
 macro_rules! info {
     ($($arg:tt)*) => ({
         if protocol::info::Severity::Info as u8 >= $crate::logger::LOG_LEVEL {
-            let mut log_line = protocol::info::log_line(protocol::info::Severity::Info, $crate::logger::MAX_LOG_LINE_SIZE);
+            let mut log_line = protocol::info::LogLine::new(protocol::info::Severity::Info, $crate::logger::MAX_LOG_LINE_SIZE);
             $crate::log_internal!(log_line, $($arg)*);
         }
     });

@@ -1,6 +1,6 @@
 use protocol::info::{
     ConnectionEndV4, ConnectionEndV6, ConnectionInfoV4, ConnectionInfoV6, ConnectionUpdateEnd,
-    ConnectionUpdateV4, ConnectionUpdateV6, Info, Sink, Writer,
+    ConnectionUpdateV4, ConnectionUpdateV6, InfoEvent, LogLine, Sink, Writer,
 };
 
 use crate::id_cache::{IdCache, PACKET_MISSING_ID};
@@ -19,7 +19,7 @@ pub enum Event {
     UpdateV6(ConnectionUpdateV6),
     UpdateEnd(ConnectionUpdateEnd),
     /// Log lines stay dynamic: they are rare and their length varies.
-    Log(Info),
+    Log(LogLine),
 }
 
 impl Event {
@@ -33,7 +33,7 @@ impl Event {
             Event::UpdateV4(info) => info.serialized_size(),
             Event::UpdateV6(info) => info.serialized_size(),
             Event::UpdateEnd(info) => info.serialized_size(),
-            Event::Log(info) => info.serialized_size(),
+            Event::Log(line) => line.serialized_size(),
         }
     }
 
@@ -60,12 +60,12 @@ impl Event {
         match self {
             Event::ConnectionV4(info) => info.write(sink, payload),
             Event::ConnectionV6(info) => info.write(sink, payload),
-            Event::EndV4(info) => info.write(sink),
-            Event::EndV6(info) => info.write(sink),
-            Event::UpdateV4(info) => info.write(sink),
-            Event::UpdateV6(info) => info.write(sink),
-            Event::UpdateEnd(info) => info.write(sink),
-            Event::Log(info) => info.write(sink),
+            Event::EndV4(info) => info.write(sink, &[]),
+            Event::EndV6(info) => info.write(sink, &[]),
+            Event::UpdateV4(info) => info.write(sink, &[]),
+            Event::UpdateV6(info) => info.write(sink, &[]),
+            Event::UpdateEnd(info) => info.write(sink, &[]),
+            Event::Log(line) => line.write(sink),
         }
     }
 }

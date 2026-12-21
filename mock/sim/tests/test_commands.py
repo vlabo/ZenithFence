@@ -205,14 +205,14 @@ class BadVerdictTests(unittest.TestCase):
 class MalformedCommandTests(unittest.TestCase):
     # (command bytes, the error the driver logs for it)
     MALFORMED = [
-        (b"", "unknown or empty command (0 bytes)"),
-        (b"\x09", "unknown or empty command (1 bytes)"),
-        (b"\xff" + bytes(20), "unknown or empty command (21 bytes)"),
-        (b"\x01", "verdict command too short (0 bytes)"),
-        (b"\x01" + bytes(8), "verdict command too short (8 bytes)"),
-        (b"\x02" + bytes(13), "updateV4 command too short (13 bytes)"),
-        (b"\x03" + bytes(37), "updateV6 command too short (37 bytes)"),
-        (b"\x05" + bytes(7), "getConnectionsUpdate command too short (7 bytes)"),
+        (b"", "invalid command: empty command"),
+        (b"\x09", "invalid command: unknown command type 9"),
+        (b"\xff" + bytes(20), "invalid command: unknown command type 255"),
+        (b"\x01", "invalid command: Verdict command too short (0 bytes)"),
+        (b"\x01" + bytes(8), "invalid command: Verdict command too short (8 bytes)"),
+        (b"\x02" + bytes(13), "invalid command: UpdateV4 command too short (13 bytes)"),
+        (b"\x03" + bytes(37), "invalid command: UpdateV6 command too short (37 bytes)"),
+        (b"\x05" + bytes(7), "invalid command: GetConnectionsUpdate command too short (7 bytes)"),
     ]
 
     def test_malformed_commands_are_logged_and_ignored(self):
@@ -384,7 +384,7 @@ class InfoCommandTests(unittest.TestCase):
     def test_get_logs_empties_the_log(self):
         with attached() as (sim, _agent):
             sim.send(b"\x09")
-            self.assertTrue(any("unknown or empty command" in line for line in driver_logs(sim)))
+            self.assertTrue(any("invalid command: unknown command type" in line for line in driver_logs(sim)))
             self.assertEqual(driver_logs(sim), [], "a line is handed out once")
 
     def test_get_logs_reaches_the_agent(self):
