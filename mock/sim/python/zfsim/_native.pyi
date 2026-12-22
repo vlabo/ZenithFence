@@ -319,6 +319,9 @@ class Injected:
     @property
     def loopback(self) -> bool: ...
     @property
+    def interface_index(self) -> int:
+        """The interface the driver asked to inject on."""
+    @property
     def data(self) -> bytes:
         """What the driver handed to the inject call."""
 
@@ -401,12 +404,15 @@ class Sim:
         pid: int = 0,
         reauth: bool = False,
         payload: bytes | None = None,
-        interface: int = 0,
+        interface: int | None = 0,
+        local_interface: int | None = None,
     ) -> CalloutOutcome:
         """ALE outbound-connect classify: the first packet of a new outbound
         flow. A new flow pends (`absorb`) until the agent decides. `payload`
-        rides the pended packet to the agent. `interface` is the interface index
-        the classify reports."""
+        rides the pended packet to the agent. `interface` is the interface
+        that carries the packet (the classify's next-hop interface; None: empty),
+        `local_interface` the one that owns the local address (by default the
+        same)."""
     def ale_accept(
         self,
         flow: Flow,
@@ -414,10 +420,13 @@ class Sim:
         pid: int = 0,
         reauth: bool = False,
         payload: bytes | None = None,
-        interface: int = 0,
+        interface: int | None = 0,
+        local_interface: int | None = None,
     ) -> CalloutOutcome:
-        """ALE inbound-accept classify. `interface` is the interface index the
-        classify reports."""
+        """ALE inbound-accept classify. `interface` is the interface the packet
+        came in on (the classify's arrival interface; None: empty),
+        `local_interface` the one that owns the local address (by default the
+        same)."""
     def packet(
         self, flow: Flow, direction: _Direction, payload: bytes | None = None, *, interface: int = 0
     ) -> CalloutOutcome:

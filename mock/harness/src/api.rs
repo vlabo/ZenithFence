@@ -425,12 +425,29 @@ fn interface_values(len: usize, field: usize, interface_index: u32) -> Vec<Value
     v
 }
 
+/// The interfaces an ALE classify reports. They differ when the weak host model lets an address be
+/// used on another interface than the one that owns it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AleInterfaces {
+    /// The interface that carries the packet: a connect's next-hop interface, an accept's arrival
+    /// interface. `None`: the field is empty (`FWP_EMPTY`).
+    pub carrying: Option<u32>,
+    /// The interface that owns the local address: the layer's `InterfaceIndex`.
+    pub local: u32,
+}
+
+impl AleInterfaces {
+    fn carrying_value(&self) -> Value {
+        self.carrying.map_or(Value::Empty, Value::U32)
+    }
+}
+
 /// ALE outbound-connect classify: the first packet of a new outbound flow.
 pub fn ale_connect_v4(
     spec: TupleSpecV4,
     reauthorize: bool,
     process_id: u64,
-    interface_index: u32,
+    interfaces: AleInterfaces,
     payload: &[u8],
 ) -> CalloutResult {
     use layer::FieldsAleAuthConnectV4 as F;
@@ -442,7 +459,8 @@ pub fn ale_connect_v4(
     v[F::IpRemoteAddress as usize] = Value::U32(u32::from_be_bytes(t.remote.octets()));
     v[F::IpRemotePort as usize] = Value::U16(t.rport);
     v[F::Flags as usize] = Value::U32(reauth_flag(reauthorize));
-    v[F::InterfaceIndex as usize] = Value::U32(interface_index);
+    v[F::InterfaceIndex as usize] = Value::U32(interfaces.local);
+    v[F::NexthopInterfaceIndex as usize] = interfaces.carrying_value();
     // Outbound ALE: WFP hands over the packet from its transport header on.
     drive(
         Layer::AleAuthConnectV4,
@@ -461,7 +479,7 @@ pub fn ale_accept_v4(
     spec: TupleSpecV4,
     reauthorize: bool,
     process_id: u64,
-    interface_index: u32,
+    interfaces: AleInterfaces,
     payload: &[u8],
 ) -> CalloutResult {
     use layer::FieldsAleAuthRecvAcceptV4 as F;
@@ -473,7 +491,8 @@ pub fn ale_accept_v4(
     v[F::IpRemoteAddress as usize] = Value::U32(u32::from_be_bytes(t.remote.octets()));
     v[F::IpRemotePort as usize] = Value::U16(t.rport);
     v[F::Flags as usize] = Value::U32(reauth_flag(reauthorize));
-    v[F::InterfaceIndex as usize] = Value::U32(interface_index);
+    v[F::InterfaceIndex as usize] = Value::U32(interfaces.local);
+    v[F::ArrivalInterfaceIndex as usize] = interfaces.carrying_value();
     // Inbound ALE: the data pointer starts past IP+transport; the callout
     // retreats `ip_header_size + transport_header_size` before cloning.
     let tp = transport_header_len(t.proto);
@@ -494,7 +513,7 @@ pub fn ale_connect_v6(
     spec: TupleSpecV6,
     reauthorize: bool,
     process_id: u64,
-    interface_index: u32,
+    interfaces: AleInterfaces,
     payload: &[u8],
 ) -> CalloutResult {
     use layer::FieldsAleAuthConnectV6 as F;
@@ -506,7 +525,8 @@ pub fn ale_connect_v6(
     v[F::IpRemoteAddress as usize] = Value::Bytes16(t.remote.octets());
     v[F::IpRemotePort as usize] = Value::U16(t.rport);
     v[F::Flags as usize] = Value::U32(reauth_flag(reauthorize));
-    v[F::InterfaceIndex as usize] = Value::U32(interface_index);
+    v[F::InterfaceIndex as usize] = Value::U32(interfaces.local);
+    v[F::NexthopInterfaceIndex as usize] = interfaces.carrying_value();
     drive(
         Layer::AleAuthConnectV6,
         v,
@@ -524,7 +544,7 @@ pub fn ale_accept_v6(
     spec: TupleSpecV6,
     reauthorize: bool,
     process_id: u64,
-    interface_index: u32,
+    interfaces: AleInterfaces,
     payload: &[u8],
 ) -> CalloutResult {
     use layer::FieldsAleAuthRecvAcceptV6 as F;
@@ -536,7 +556,8 @@ pub fn ale_accept_v6(
     v[F::IpRemoteAddress as usize] = Value::Bytes16(t.remote.octets());
     v[F::IpRemotePort as usize] = Value::U16(t.rport);
     v[F::Flags as usize] = Value::U32(reauth_flag(reauthorize));
-    v[F::InterfaceIndex as usize] = Value::U32(interface_index);
+    v[F::InterfaceIndex as usize] = Value::U32(interfaces.local);
+    v[F::ArrivalInterfaceIndex as usize] = interfaces.carrying_value();
     let tp = transport_header_len(t.proto);
     drive(
         Layer::AleAuthRecvAcceptV6,

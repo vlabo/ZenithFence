@@ -22,6 +22,8 @@ pub struct TransportPacketList {
     pub net_buffer_list_queue: NetBufferList,
     pub(crate) ipv6: bool,
     pub(crate) inbound: bool,
+    pub(crate) interface_index: u32,
+    pub(crate) sub_interface_index: u32,
 }
 
 /// One packet the driver handed to the injector, as a harness can observe it.
@@ -34,6 +36,10 @@ pub struct InjectedPacket {
     pub inbound: bool,
     pub loopback: bool,
     pub transport: bool,
+    /// The interface the driver asked to inject on. The real outbound transport inject takes none
+    /// and ignores it.
+    pub interface_index: u32,
+    pub sub_interface_index: u32,
     pub data: Vec<u8>,
 }
 
@@ -111,6 +117,8 @@ impl Injector {
             inbound: inject_info.inbound,
             loopback: inject_info.loopback,
             transport: false,
+            interface_index: inject_info.interface_index,
+            sub_interface_index: inject_info.sub_interface_index,
             data: data.to_vec(),
         });
         Ok(())
@@ -136,6 +144,8 @@ impl Injector {
                     inbound: packet_list.inbound,
                     loopback: false,
                     transport: true,
+                    interface_index: packet_list.interface_index,
+                    sub_interface_index: packet_list.sub_interface_index,
                     data: data.to_vec(),
                 });
             }
@@ -175,13 +185,15 @@ impl Injector {
         net_allocator: &NetworkAllocator,
         _remote_ip_slice: &[u8],
         inbound: bool,
-        _interface_index: u32,
-        _sub_interface_index: u32,
+        interface_index: u32,
+        sub_interface_index: u32,
     ) -> Result<TransportPacketList, String> {
         Ok(TransportPacketList {
             net_buffer_list_queue: net_buffer.clone_as_nbl(net_allocator)?,
             ipv6,
             inbound,
+            interface_index,
+            sub_interface_index,
         })
     }
 }
