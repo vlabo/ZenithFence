@@ -43,6 +43,7 @@ class FlowPlan:
     bursts: list[Burst] = field(default_factory=list)
     reauth_after: int | None = None  # reauthorize before this burst index
     release_port: bool = False
+    interface: int = 0  # the interface index the classifies report
 
     def __str__(self) -> str:
         return f"{self.name} {self.flow!r} {self.direction} pid={self.pid}"
@@ -57,7 +58,8 @@ class FlowResult:
 
 def _ale(sim: Sim, plan: FlowPlan, reauth: bool = False) -> CalloutOutcome:
     run = sim.ale_connect if plan.direction == "outbound" else sim.ale_accept
-    return run(plan.flow, pid=plan.pid, reauth=reauth, payload=plan.first_payload)
+    return run(plan.flow, pid=plan.pid, reauth=reauth, payload=plan.first_payload,
+               interface=plan.interface)
 
 
 def _enforced(verdict: Verdict, outcome: CalloutOutcome) -> bool:
@@ -103,7 +105,8 @@ def run_flow(sim: Sim, plan: FlowPlan, timeout: float = 5.0) -> FlowResult:
                 again = _ale(sim, plan, reauth=True)
                 if again.action != FWP_ACTION_PERMIT:
                     raise TrafficError(f"{plan}: reauthorization not permitted ({again!r})")
-            outcome = sim.packet(plan.flow, burst.direction, burst.payload)
+            outcome = sim.packet(plan.flow, burst.direction, burst.payload,
+                                 interface=plan.interface)
             if not _enforced(result.verdict, outcome):
                 raise TrafficError(
                     f"{plan}: burst {i} not enforced under {result.verdict.name} ({outcome!r})"
