@@ -66,15 +66,15 @@ findings depend on:
 | [ZF-26](#zf-26) | A failed callout unregister at unload is ignored | Driver, to investigate | Possibly high | none | Code only |
 | [ZF-27](#zf-27) | Smaller teardown and logging issues | Driver, low | Low | none | Test only |
 | [ZF-28](#zf-28) | **Fixed** (`fix/idle-flow-eviction`): `KextFile.Close` and `Cancel` hung while a read was pending (the device read still cannot be cancelled) | Go library bug | Medium | 3 regression | Code |
-| [ZF-29](#zf-29) | `RecvInfo` reads a frame with one `Read`, not `io.ReadFull` | Go library bug | Low | 1 skip | Code |
-| [ZF-30](#zf-30) | A zero-length frame at the end of the data reads as end of stream | Go library, questionable | Low | 1 skip | Code |
+| [ZF-29](#zf-29) | **Fixed** (`feature/interface-id`): `RecvInfo` read a frame with one `Read`, not `io.ReadFull` | Go library bug | Low | 1 regression | Code |
+| [ZF-30](#zf-30) | **Fixed** (`feature/interface-id`): a zero-length frame at the end of the data read as end of stream | Go library, questionable | Low | 1 regression | Code |
 | [ZF-31](#zf-31) | `RecvInfo` trusts the frame's size field and the info type | Go library, to investigate | Low | none | Code only |
 | [ZF-32](#zf-32) | **Fixed** (`fix/idle-flow-eviction`): `kext_tester` answered info-only events | `kext_tester` bug | Low | 1 regression | Code |
 | [ZF-33](#zf-33) | **Fixed** (`fix/idle-flow-eviction`): `kext_tester` panicked on connection updates | `kext_tester` bug | Low | 1 regression | Code |
 | [ZF-34](#zf-34) | Gaps in the sim and the test infrastructure | Sim / tests | — | — | — |
 | [ZF-35](#zf-35) | Documentation that does not match the code | Docs | — | — | — |
 
-No Python test is an expected failure any more. 2 Go skips show the open findings (ZF-29, ZF-30).
+No Python test is an expected failure any more, and no Go test skips for a known issue.
 
 ---
 
@@ -362,23 +362,24 @@ No Python test is an expected failure any more. 2 Go skips show the open finding
 - **Regression tests:** `test_go_agent.py` `LifecycleTests.test_agent_closing_its_handle_while_a_read_is_pending`; `kext_interface/kext_file_close_test.go` `TestCloseCancelsPendingRead`, `TestCancelAbortsPendingRead`
 
 ### ZF-29
-**`RecvInfo` reads a frame with one `Read`, not `io.ReadFull`.**
+**Fixed in `kext_interface` on `feature/interface-id`.** **`RecvInfo` read a frame with one `Read`, not `io.ReadFull`.**
 
-- **Where:** [info.go:260-261](../kext_interface/info.go#L260).
-- **What happens:** a reader that returns less than asked fails with "not enough data read". `KextFile.Read` and the Unix framed connection fill the buffer, so the shipped transports are not affected.
-- **Skip:** `kext_interface/recv_info_edge_test.go` `TestRecvInfoShortReads`
+- **What happened:** a reader that returns less than asked failed with "not enough data read". `KextFile.Read` and the Unix framed connection fill the buffer, so the shipped transports were not affected.
+- **Fix:** `RecvInfo` reads the frame's header and its data with `io.ReadFull`.
+- **Regression test:** `kext_interface/recv_info_edge_test.go` `TestRecvInfoShortReads`
 
 ### ZF-30
-**A zero-length frame at the end of the data reads as end of stream.**
+**Fixed in `kext_interface` on `feature/interface-id`.** **A zero-length frame at the end of the data read as end of stream.**
 
-- **Where:** [info.go:261](../kext_interface/info.go#L261). `reader.Read` on an empty slice returns `io.EOF` from a `bytes.Reader` at its end.
-- **Skip:** `kext_interface/recv_info_edge_test.go` `TestRecvInfoZeroLengthFrameAtEndOfData`
+- **What happened:** `reader.Read` on an empty slice returns `io.EOF` from a `bytes.Reader` at its end.
+- **Fix:** `io.ReadFull` does not read at all for an empty slice.
+- **Regression test:** `kext_interface/recv_info_edge_test.go` `TestRecvInfoZeroLengthFrameAtEndOfData`
 
 ### ZF-31
 **`RecvInfo` trusts the frame's size field and the info type** (code reading only):
 
-- **Allocation size from the stream.** A corrupt size field allocates up to 4 GiB ([info.go:192](../kext_interface/info.go#L192), [:218](../kext_interface/info.go#L218), [:260](../kext_interface/info.go#L260)).
-- **Unknown info type.** `ErrorUnknownInfoType` ([info.go:287](../kext_interface/info.go#L287)) is returned to the caller. Check whether nexufend's event loop stops on it.
+- **Allocation size from the stream.** A corrupt frame size allocates up to 4 GiB ([info.go:244](../kext_interface/info.go#L244)). A corrupt payload size does not: the payload is a part of the frame's data, and a size past its end is an error.
+- **Unknown info type.** `ErrorUnknownInfoType` ([info.go:267](../kext_interface/info.go#L267)) is returned to the caller. Check whether nexufend's event loop stops on it.
 - **`Compare` ignores the payload.**
 
 ### ZF-32

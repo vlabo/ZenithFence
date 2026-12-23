@@ -14,7 +14,6 @@ import (
 	"errors"
 	"io"
 	"math"
-	"strings"
 	"testing"
 	"testing/iotest"
 )
@@ -198,12 +197,6 @@ func TestRecvInfoZeroLengthFrames(t *testing.T) {
 // reported as that frame.
 func TestRecvInfoZeroLengthFrameAtEndOfData(t *testing.T) {
 	_, err := RecvInfo(bytes.NewReader(frame(9, nil)))
-	if errors.Is(err, io.EOF) {
-		t.Skipf("KNOWN ISSUE (info.go RecvInfo): a zero-length frame is read with reader.Read(data) on an " +
-			"empty slice, which a bytes.Reader at its end answers with io.EOF, so the frame is reported " +
-			"as the end of the stream (on a KextFile the empty Read refills the buffer instead and blocks " +
-			"until the next event). The driver never writes zero-length frames.")
-	}
 	if !errors.Is(err, ErrorUnknownInfoType) {
 		t.Errorf("unknown zero-length frame at the end: %v, want ErrorUnknownInfoType", err)
 	}
@@ -229,12 +222,6 @@ func TestRecvInfoShortReads(t *testing.T) {
 		for i := 0; i < 6; i++ {
 			info, err := RecvInfo(reader)
 			if err != nil {
-				if strings.Contains(err.Error(), "not enough data read") {
-					t.Skipf("KNOWN ISSUE (info.go RecvInfo): the frame data is read with a single "+
-						"reader.Read(data) instead of io.ReadFull, so a reader that returns less than "+
-						"asked fails with %q (%s, frame %d). KextFile.Read and the Unix framedConn fill the "+
-						"buffer, so the shipped transports are not affected.", err, wrap.name, i)
-				}
 				t.Fatalf("%s frame %d: %v", wrap.name, i, err)
 			}
 			if info == nil {
