@@ -418,8 +418,38 @@ pub fn filter_engine_snapshot() -> Option<FilterEngineSnapshot> {
 
 // ---- ALE callouts ---------------------------------------------------------
 
+/// A classify `values` vector of `len` fields, all 0 but the interface index field `field`.
+fn interface_values(len: usize, field: usize, interface_index: u32) -> Vec<Value> {
+    let mut v = vec![Value::U32(0); len];
+    v[field] = Value::U32(interface_index);
+    v
+}
+
+/// The interfaces an ALE classify reports. They differ when the weak host model lets an address be
+/// used on another interface than the one that owns it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AleInterfaces {
+    /// The interface that carries the packet: a connect's next-hop interface, an accept's arrival
+    /// interface. `None`: the field is empty (`FWP_EMPTY`).
+    pub carrying: Option<u32>,
+    /// The interface that owns the local address: the layer's `InterfaceIndex`.
+    pub local: u32,
+}
+
+impl AleInterfaces {
+    fn carrying_value(&self) -> Value {
+        self.carrying.map_or(Value::Empty, Value::U32)
+    }
+}
+
 /// ALE outbound-connect classify: the first packet of a new outbound flow.
-pub fn ale_connect_v4(spec: TupleSpecV4, reauthorize: bool, process_id: u64, payload: &[u8]) -> CalloutResult {
+pub fn ale_connect_v4(
+    spec: TupleSpecV4,
+    reauthorize: bool,
+    process_id: u64,
+    interfaces: AleInterfaces,
+    payload: &[u8],
+) -> CalloutResult {
     use layer::FieldsAleAuthConnectV4 as F;
     let t = TupleV4::from_spec(&spec);
     let mut v = vec![Value::U32(0); F::Max as usize];
@@ -429,6 +459,8 @@ pub fn ale_connect_v4(spec: TupleSpecV4, reauthorize: bool, process_id: u64, pay
     v[F::IpRemoteAddress as usize] = Value::U32(u32::from_be_bytes(t.remote.octets()));
     v[F::IpRemotePort as usize] = Value::U16(t.rport);
     v[F::Flags as usize] = Value::U32(reauth_flag(reauthorize));
+    v[F::InterfaceIndex as usize] = Value::U32(interfaces.local);
+    v[F::NexthopInterfaceIndex as usize] = interfaces.carrying_value();
     // Outbound ALE: WFP hands over the packet from its transport header on.
     drive(
         Layer::AleAuthConnectV4,
@@ -443,7 +475,13 @@ pub fn ale_connect_v4(spec: TupleSpecV4, reauthorize: bool, process_id: u64, pay
 }
 
 /// ALE inbound-accept classify.
-pub fn ale_accept_v4(spec: TupleSpecV4, reauthorize: bool, process_id: u64, payload: &[u8]) -> CalloutResult {
+pub fn ale_accept_v4(
+    spec: TupleSpecV4,
+    reauthorize: bool,
+    process_id: u64,
+    interfaces: AleInterfaces,
+    payload: &[u8],
+) -> CalloutResult {
     use layer::FieldsAleAuthRecvAcceptV4 as F;
     let t = TupleV4::from_spec(&spec);
     let mut v = vec![Value::U32(0); F::Max as usize];
@@ -453,6 +491,8 @@ pub fn ale_accept_v4(spec: TupleSpecV4, reauthorize: bool, process_id: u64, payl
     v[F::IpRemoteAddress as usize] = Value::U32(u32::from_be_bytes(t.remote.octets()));
     v[F::IpRemotePort as usize] = Value::U16(t.rport);
     v[F::Flags as usize] = Value::U32(reauth_flag(reauthorize));
+    v[F::InterfaceIndex as usize] = Value::U32(interfaces.local);
+    v[F::ArrivalInterfaceIndex as usize] = interfaces.carrying_value();
     // Inbound ALE: the data pointer starts past IP+transport; the callout
     // retreats `ip_header_size + transport_header_size` before cloning.
     let tp = transport_header_len(t.proto);
@@ -469,7 +509,13 @@ pub fn ale_accept_v4(spec: TupleSpecV4, reauthorize: bool, process_id: u64, payl
 }
 
 /// See [`ale_connect_v4`]; v6 flavor.
-pub fn ale_connect_v6(spec: TupleSpecV6, reauthorize: bool, process_id: u64, payload: &[u8]) -> CalloutResult {
+pub fn ale_connect_v6(
+    spec: TupleSpecV6,
+    reauthorize: bool,
+    process_id: u64,
+    interfaces: AleInterfaces,
+    payload: &[u8],
+) -> CalloutResult {
     use layer::FieldsAleAuthConnectV6 as F;
     let t = TupleV6::from_spec(&spec);
     let mut v = vec![Value::U32(0); F::Max as usize];
@@ -479,6 +525,8 @@ pub fn ale_connect_v6(spec: TupleSpecV6, reauthorize: bool, process_id: u64, pay
     v[F::IpRemoteAddress as usize] = Value::Bytes16(t.remote.octets());
     v[F::IpRemotePort as usize] = Value::U16(t.rport);
     v[F::Flags as usize] = Value::U32(reauth_flag(reauthorize));
+    v[F::InterfaceIndex as usize] = Value::U32(interfaces.local);
+    v[F::NexthopInterfaceIndex as usize] = interfaces.carrying_value();
     drive(
         Layer::AleAuthConnectV6,
         v,
@@ -492,7 +540,13 @@ pub fn ale_connect_v6(spec: TupleSpecV6, reauthorize: bool, process_id: u64, pay
 }
 
 /// See [`ale_accept_v4`]; v6 flavor.
-pub fn ale_accept_v6(spec: TupleSpecV6, reauthorize: bool, process_id: u64, payload: &[u8]) -> CalloutResult {
+pub fn ale_accept_v6(
+    spec: TupleSpecV6,
+    reauthorize: bool,
+    process_id: u64,
+    interfaces: AleInterfaces,
+    payload: &[u8],
+) -> CalloutResult {
     use layer::FieldsAleAuthRecvAcceptV6 as F;
     let t = TupleV6::from_spec(&spec);
     let mut v = vec![Value::U32(0); F::Max as usize];
@@ -502,6 +556,8 @@ pub fn ale_accept_v6(spec: TupleSpecV6, reauthorize: bool, process_id: u64, payl
     v[F::IpRemoteAddress as usize] = Value::Bytes16(t.remote.octets());
     v[F::IpRemotePort as usize] = Value::U16(t.rport);
     v[F::Flags as usize] = Value::U32(reauth_flag(reauthorize));
+    v[F::InterfaceIndex as usize] = Value::U32(interfaces.local);
+    v[F::ArrivalInterfaceIndex as usize] = interfaces.carrying_value();
     let tp = transport_header_len(t.proto);
     drive(
         Layer::AleAuthRecvAcceptV6,
@@ -518,7 +574,7 @@ pub fn ale_accept_v6(spec: TupleSpecV6, reauthorize: bool, process_id: u64, payl
 // ---- Packet-layer callouts ------------------------------------------------
 
 /// IP-packet-layer classify for a packet of `spec` built around `payload`.
-pub fn packet_v4(spec: TupleSpecV4, direction: Direction, payload: &[u8]) -> CalloutResult {
+pub fn packet_v4(spec: TupleSpecV4, direction: Direction, interface_index: u32, payload: &[u8]) -> CalloutResult {
     let t = TupleV4::from_spec(&spec);
     let packet = build_packet_v4(&t, direction, payload);
     match direction {
@@ -527,7 +583,7 @@ pub fn packet_v4(spec: TupleSpecV4, direction: Direction, payload: &[u8]) -> Cal
             // Inbound packet-layer NBLs start past the IP header; the callout retreats.
             drive(
                 Layer::InboundIppacketV4,
-                vec![Value::U32(0); F::Max as usize],
+                interface_values(F::Max as usize, F::InterfaceIndex as usize, interface_index),
                 None,
                 packet,
                 IP4_HDR as usize,
@@ -540,7 +596,7 @@ pub fn packet_v4(spec: TupleSpecV4, direction: Direction, payload: &[u8]) -> Cal
             use layer::FieldsOutboundIppacketV4 as F;
             drive(
                 Layer::OutboundIppacketV4,
-                vec![Value::U32(0); F::Max as usize],
+                interface_values(F::Max as usize, F::InterfaceIndex as usize, interface_index),
                 None,
                 packet,
                 0,
@@ -553,7 +609,7 @@ pub fn packet_v4(spec: TupleSpecV4, direction: Direction, payload: &[u8]) -> Cal
 }
 
 /// See [`packet_v4`]; v6 flavor.
-pub fn packet_v6(spec: TupleSpecV6, direction: Direction, payload: &[u8]) -> CalloutResult {
+pub fn packet_v6(spec: TupleSpecV6, direction: Direction, interface_index: u32, payload: &[u8]) -> CalloutResult {
     let t = TupleV6::from_spec(&spec);
     let packet = build_packet_v6(&t, direction, payload);
     match direction {
@@ -561,7 +617,7 @@ pub fn packet_v6(spec: TupleSpecV6, direction: Direction, payload: &[u8]) -> Cal
             use layer::FieldsInboundIppacketV6 as F;
             drive(
                 Layer::InboundIppacketV6,
-                vec![Value::U32(0); F::Max as usize],
+                interface_values(F::Max as usize, F::InterfaceIndex as usize, interface_index),
                 None,
                 packet,
                 IP6_HDR as usize,
@@ -574,7 +630,7 @@ pub fn packet_v6(spec: TupleSpecV6, direction: Direction, payload: &[u8]) -> Cal
             use layer::FieldsOutboundIppacketV6 as F;
             drive(
                 Layer::OutboundIppacketV6,
-                vec![Value::U32(0); F::Max as usize],
+                interface_values(F::Max as usize, F::InterfaceIndex as usize, interface_index),
                 None,
                 packet,
                 0,

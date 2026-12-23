@@ -62,12 +62,13 @@ impl IdCache {
     }
 
     /// Adds a packet awaiting a verdict. Returns its id and the event that tells user space about
-    /// it.
+    /// it. `interface_index` is the interface the packet goes out of or came in on.
     pub fn push(
         &self,
         value: (Key, Packet),
         process_id: u64,
         direction: Direction,
+        interface_index: u32,
         ale_layer: bool,
     ) -> (u64, Option<Event>) {
         // Assign the id and enqueue under the *same* lock. This keeps the deque
@@ -77,7 +78,15 @@ impl IdCache {
         // relative to id order and break the search invariant.
         let mut values = self.values.write_lock();
         let id = self.next_id.fetch_add(1, Ordering::SeqCst); // Assuming this will not overflow.
-        let info = build_info(&value.0, id, process_id, direction, &value.1, ale_layer);
+        let info = build_info(
+            &value.0,
+            id,
+            process_id,
+            direction,
+            interface_index,
+            &value.1,
+            ale_layer,
+        );
         // Taken under the lock too, so the deque is in time order as well as in id order.
         let queued_at_ms = wdk::utils::get_monotonic_ms();
         values.push_back(Entry {
@@ -219,12 +228,18 @@ fn get_payload<'a>(packet: &'a Packet) -> Option<&'a [u8]> {
 /// connection and its process id, leaving the real packet to be sent and reinjected by the
 /// packet layer. This is the case for inbound loopback and for reauthorized outbound
 /// connections (which cannot be pended).
-pub fn build_info_only(key: &Key, process_id: u64, direction: Direction) -> Option<Event> {
+pub fn build_info_only(
+    key: &Key,
+    process_id: u64,
+    direction: Direction,
+    interface_index: u32,
+) -> Option<Event> {
     connection_event(
         key,
         PACKET_MISSING_ID,
         process_id,
         direction,
+        interface_index,
         4, // Transport layer
         0,
     )
@@ -237,6 +252,7 @@ pub fn build_info(
     packet_id: u64,
     process_id: u64,
     direction: Direction,
+    interface_index: u32,
     packet: &Packet,
     ale_layer: bool,
 ) -> Option<Event> {
@@ -255,6 +271,7 @@ pub fn build_info(
         packet_id,
         process_id,
         direction,
+        interface_index,
         payload_layer,
         payload_len,
     )
@@ -265,6 +282,7 @@ fn connection_event(
     id: u64,
     process_id: u64,
     direction: Direction,
+    interface_index: u32,
     payload_layer: u8,
     payload_len: u32,
 ) -> Option<Event> {
@@ -284,6 +302,7 @@ fn connection_event(
                 remote_ip: remote_ip.octets(),
                 local_port,
                 remote_port,
+                interface_index,
                 payload_layer,
                 payload_len,
             }))
@@ -298,6 +317,7 @@ fn connection_event(
                 remote_ip: remote_ip.octets(),
                 local_port,
                 remote_port,
+                interface_index,
                 payload_layer,
                 payload_len,
             }))

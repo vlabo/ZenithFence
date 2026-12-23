@@ -891,12 +891,12 @@ OP_WEIGHTS = [
 ]
 
 MALFORMED = [
-    (b"\x09", "unknown or empty command (1 bytes)"),
-    (b"\xfe" + bytes(4), "unknown or empty command (5 bytes)"),
-    (b"\x01" + bytes(3), "verdict command too short (3 bytes)"),
-    (b"\x02" + bytes(5), "updateV4 command too short (5 bytes)"),
-    (b"\x03" + bytes(20), "updateV6 command too short (20 bytes)"),
-    (b"\x05" + bytes(2), "getConnectionsUpdate command too short (2 bytes)"),
+    (b"\x09", "invalid command: unknown command type 9"),
+    (b"\xfe" + bytes(4), "invalid command: unknown command type 254"),
+    (b"\x01" + bytes(3), "invalid command: Verdict command too short (3 bytes)"),
+    (b"\x02" + bytes(5), "invalid command: UpdateV4 command too short (5 bytes)"),
+    (b"\x03" + bytes(20), "invalid command: UpdateV6 command too short (20 bytes)"),
+    (b"\x05" + bytes(2), "invalid command: GetConnectionsUpdate command too short (2 bytes)"),
 ]
 
 

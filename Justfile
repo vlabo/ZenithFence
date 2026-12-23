@@ -43,11 +43,7 @@ test-protocol:
 
 [working-directory: './kext_interface']
 test-kext-interface:
-	go test -run 'TestRustInfoFile|TestInfoDiffFile|TestOpenPipe|TestFramedConn'
-
-[working-directory: './kext_interface']
-kext-interface-gen:
-	go test -run 'TestGenerateCommandFile|TestGenerateCommandDiff'
+	go test -run 'TestWire|TestOpenPipe|TestFramedConn'
 
 # The driver's own unit tests (#[cfg(test)] in driver/src), built for the host
 # over the mock WDK (mock/driver) -- no kernel needed.
@@ -55,7 +51,7 @@ kext-interface-gen:
 test-driver:
 	cargo test -p driver-mock
 
-test: kext-interface-gen test-protocol test-kext-interface test-driver
+test: test-protocol test-kext-interface test-driver
 
 # Regenerate the LLM reference files under docs/LLMs/ (see docs/LLMs/README.md).
 gen-llm-docs:

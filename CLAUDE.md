@@ -23,13 +23,12 @@ just build --release    # release
 just link
 just link --release
 
-# Run all tests (generates fixtures, then runs Rust + Go tests)
+# Run all tests (Rust + Go protocol tests, driver unit tests)
 just test
 
 # Individual test targets
 just test-protocol          # Rust serialization tests (protocol/)
 just test-kext-interface    # Go parsing tests (kext_interface/)
-just kext-interface-gen     # Regenerate binary test fixtures
 just test-driver            # The driver's own unit tests, built for the host over the mock WDK
 just sim-test               # Python scenario tests (mock/sim/): the mock driver served to a PipeAgent / kext_tester
 just sim-wheels             # zfsim wheels for Windows/Linux/macOS into mock/sim/dist/ (Docker); CI attaches them to each release
@@ -124,9 +123,9 @@ Binary, little-endian, no framing library.
 
 - **Commands (user→kernel write):** `CommandType` byte prefix — `Shutdown(0)`, `Verdict(1)`, `UpdateV4(2)`, `UpdateV6(3)`, `ClearCache(4)`, `GetConnectionsUpdate(5)`, `GetLogs(6)`, `PrintMemoryStats(7)`, `CleanEndedConnections(8)`
 - **Info events (kernel→user read):** tagged structs per event type
-- **Cross-language contract tested by:** `protocol/tests/` (Rust) and `kext_interface/` Go tests reading `rust_info_test.bin` / `go_command_test.bin`
+- **Cross-language contract tested by:** `protocol/src/wire_test.rs` and `kext_interface/wire_test.go`. Both build the same messages from one seeded generator (implemented in each language), serialize them and compare FNV-1a hashes against an `EXPECTED` table kept identical in both files. No files are exchanged.
 
-Whenever the protocol changes, regenerate test fixtures with `just kext-interface-gen` and run `just test`.
+Whenever the protocol changes, run `just test`: a failing wire test prints the new hash entries; update the table in both files (and the generators, if fields changed).
 
 ## Important Constraints
 

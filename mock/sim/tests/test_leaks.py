@@ -819,9 +819,22 @@ class TeardownLeakTests(LeakTestCase):
             self.assertTrue(sim.wait_agent(timeout=5))
             agent.stop()
             self.assertTrue(wait_for(lambda: not sim.agent_connected))
-            for i in range(MAX_PENDING_PACKETS + 16):
-                flow = Flow("tcp", "127.0.0.1", 8080, "127.0.0.1", 10000 + i % 50000)
+
+            def accept(port: int) -> None:
+                flow = Flow("tcp", "127.0.0.1", 8080, "127.0.0.1", port)
                 self.assertEqual(outcome_name(sim.ale_accept(flow, pid=1)), "permit")
+
+            # The sim's event pump is still blocked in a read, and only finds the agent gone when it
+            # writes what it read. Give it one event to end on: `next_event` returns once that read
+            # is over, and the pump never reads again, so from here on nothing leaves the queue.
+            accept(9999)
+            self.assertIsNotNone(sim.next_event(timeout=5), "the pump's last read")
+            self.assertEqual(sim.resources()["live"]["event_queue_entry"], 0)
+            for i in range(MAX_PENDING_PACKETS):
+                accept(10000 + i)
+            report = sim.resources()
+            self.assertEqual(report["live"]["event_queue_entry"], MAX_PENDING_PACKETS, "every event is queued")
+            accept(10000 + MAX_PENDING_PACKETS)
             report = sim.resources()
             self.assertEqual(report["live"]["event_queue_entry"], MAX_PENDING_PACKETS, "the queue is full")
             udp = Flow("udp", "10.0.0.5", 50000, "93.184.215.14", 4000)

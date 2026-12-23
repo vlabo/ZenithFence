@@ -4,7 +4,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use num_traits::FromPrimitive;
 use protocol::{
-    command::CommandType,
+    command::Command,
     info::{ConnectionUpdateEnd, Writer},
 };
 use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Address, Ipv6Address};
@@ -154,18 +154,24 @@ impl Device {
     }
 
     /// Hands a captured packet to user space: into the packet cache to wait for its verdict, and
-    /// its event into the event queue. Callable at DISPATCH_LEVEL.
+    /// its event into the event queue. `interface_index` is the interface the packet goes out of
+    /// or came in on, reported in the event. Callable at DISPATCH_LEVEL.
     pub fn queue_packet(
         &self,
         key: Key,
         packet: Packet,
         process_id: u64,
         direction: Direction,
+        interface_index: u32,
         ale_layer: bool,
     ) {
-        let (id, info) = self
-            .packet_cache
-            .push((key, packet), process_id, direction, ale_layer);
+        let (id, info) = self.packet_cache.push(
+            (key, packet),
+            process_id,
+            direction,
+            interface_index,
+            ale_layer,
+        );
 
         // Without an event (no address to report) user space never hears of the packet. A copy from
         // the packet layer never expires, so it is dropped here. A pended ALE operation is left to
@@ -325,29 +331,22 @@ impl Device {
 
     // Called when handle.Write is called from user-space.
     pub fn write(&self, write_request: &mut WriteRequest) {
-        // Try parsing the command.
-        let mut buffer = write_request.get_buffer();
-        let command = protocol::command::parse_type(buffer);
-        let Some(command) = command else {
-            err!("unknown or empty command ({} bytes)", buffer.len());
-            return;
+        let command = match protocol::command::parse(write_request.get_buffer()) {
+            Ok(command) => command,
+            Err(err) => {
+                err!("invalid command: {}", err);
+                return;
+            }
         };
-
-        // Skip command byte.
-        buffer = &buffer[1..];
 
         let mut _classify_defer = None;
 
         match command {
-            CommandType::Shutdown => {
+            Command::Shutdown => {
                 wdk::dbg!("Shutdown command");
                 self.shutdown();
             }
-            CommandType::Verdict => {
-                let Some(verdict) = protocol::command::parse_verdict(buffer) else {
-                    err!("verdict command too short ({} bytes)", buffer.len());
-                    return;
-                };
+            Command::Verdict(verdict) => {
                 wdk::dbg!("Verdict command");
                 // Received verdict decision for a specific connection.
                 if let Some((key, mut packet)) = self.packet_cache.pop_id(verdict.id) {
@@ -406,11 +405,7 @@ impl Device {
                     err!("Verdict invalid id: {}", id);
                 }
             }
-            CommandType::UpdateV4 => {
-                let Some(update) = protocol::command::parse_update_v4(buffer) else {
-                    err!("updateV4 command too short ({} bytes)", buffer.len());
-                    return;
-                };
+            Command::UpdateV4(update) => {
                 // Build the new action.
                 if let Some(verdict) = FromPrimitive::from_u8(update.verdict) {
                     // Update with new action.
@@ -431,11 +426,7 @@ impl Device {
                     err!("invalid verdict value: {}", update.verdict);
                 }
             }
-            CommandType::UpdateV6 => {
-                let Some(update) = protocol::command::parse_update_v6(buffer) else {
-                    err!("updateV6 command too short ({} bytes)", buffer.len());
-                    return;
-                };
+            Command::UpdateV6(update) => {
                 // Build the new action.
                 if let Some(verdict) = FromPrimitive::from_u8(update.verdict) {
                     // Update with new action.
@@ -456,21 +447,14 @@ impl Device {
                     err!("invalid verdict value: {}", update.verdict);
                 }
             }
-            CommandType::ClearCache => {
+            Command::ClearCache => {
                 wdk::dbg!("ClearCache command");
                 self.connection_cache.clear();
                 // Goes through the same queue as the deferred reauthorizations: it is the same
                 // reset, and only one of them can run at a time. Carries no packet of its own.
                 self.reset_filters_and_inject(None);
             }
-            CommandType::GetConnectionsUpdate => {
-                let Some(update) = protocol::command::parse_update_info(buffer) else {
-                    err!(
-                        "getConnectionsUpdate command too short ({} bytes)",
-                        buffer.len()
-                    );
-                    return;
-                };
+            Command::GetConnectionsUpdate(update) => {
                 // Report the connections that saw traffic since the previous update. The
                 // request carries the timestamp the driver sent in that update's end event
                 // (0 for the first); user space stores it without interpreting it. Ended
@@ -515,14 +499,14 @@ impl Device {
                     .event_queue
                     .push(Event::UpdateEnd(ConnectionUpdateEnd { timestamp: now }));
             }
-            CommandType::GetLogs => {
+            Command::GetLogs => {
                 wdk::dbg!("GetLogs command");
                 let lines_vec = logger::flush();
                 for line in lines_vec {
                     let _ = self.event_queue.push(Event::Log(line));
                 }
             }
-            CommandType::PrintMemoryStats => {
+            Command::PrintMemoryStats => {
                 wdk::dbg!("PrintMemoryStats command");
                 use core::fmt::Write;
 
@@ -532,7 +516,7 @@ impl Device {
                 let packets_expired = self.packet_cache.get_expired_count();
 
                 {
-                    let mut log_line = protocol::info::log_line(
+                    let mut log_line = protocol::info::LogLine::new(
                         protocol::info::Severity::Info,
                         logger::MAX_LOG_LINE_SIZE,
                     );
@@ -555,7 +539,7 @@ impl Device {
                 self.connection_cache
                     .walk_over_connections_v6(log_connection);
             }
-            CommandType::CleanEndedConnections => {
+            Command::CleanEndedConnections => {
                 wdk::dbg!("CleanEndedConnections command");
                 // The events are built while the evicted connections are still alive: they are
                 // freed as they are removed. Pushing never waits, so it is fine under the port's
@@ -814,7 +798,7 @@ fn log_connection<T: Connection>(conn: &T) {
     let status = if conn.has_ended() { " [ENDED]" } else { "" };
     let bandwidth = conn.get_bandwidth_usage();
     let mut log_line =
-        protocol::info::log_line(protocol::info::Severity::Info, logger::MAX_LOG_LINE_SIZE);
+        protocol::info::LogLine::new(protocol::info::Severity::Info, logger::MAX_LOG_LINE_SIZE);
     _ = write!(
         log_line,
         "[{}][{}] {}:{}-{}:{} pid={} {} rx={}B tx={}B{}",

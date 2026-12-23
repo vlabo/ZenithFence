@@ -392,7 +392,14 @@ fn net_buffer_action<T: IpVersion>(device: &Device, nb: &NetBuffer, ctx: &Inject
 
     match clone_packet(device, nb, ctx, key.is_loopback()) {
         // Send to Userspace
-        Ok(packet) => device.queue_packet(key, packet, process_id, direction, false),
+        Ok(packet) => device.queue_packet(
+            key,
+            packet,
+            process_id,
+            direction,
+            ctx.interface_index,
+            false,
+        ),
         Err(err) => err!("failed to clone packet: {}", err),
     }
     NbAction::Absorb

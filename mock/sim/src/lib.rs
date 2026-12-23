@@ -358,6 +358,14 @@ impl Event {
     fn flow(&self) -> Option<Flow> {
         self.tuple().map(|t| Flow(*t))
     }
+    /// The interface the packet goes out of / came in on (`"connection"` events).
+    #[getter]
+    fn interface_index(&self) -> Option<u32> {
+        match &self.info {
+            Some(Info::Connection { interface_index, .. }) => Some(*interface_index),
+            _ => None,
+        }
+    }
     #[getter]
     fn payload_layer(&self) -> Option<u8> {
         match &self.info {
@@ -564,6 +572,7 @@ struct Injected {
     ipv6: bool,
     transport: bool,
     loopback: bool,
+    interface_index: u32,
     data: Vec<u8>,
 }
 
@@ -621,6 +630,11 @@ struct Inner {
     owner: Option<Owner>,
     cmd_conn: Option<DriverConnection>,
     serving: Option<Serving>,
+}
+
+/// The interfaces of an ALE classify: `local` is the carrying one unless given.
+fn ale_interfaces(carrying: Option<u32>, local: Option<u32>) -> api::AleInterfaces {
+    api::AleInterfaces { carrying, local: local.or(carrying).unwrap_or(0) }
 }
 
 fn not_open() -> PyErr {
@@ -963,7 +977,10 @@ impl Sim {
     // ---- Injecting traffic (the "OS" side) ---------------------------------
 
     /// ALE outbound-connect classify (the first packet of a new outbound flow).
-    #[pyo3(signature = (flow, *, pid=0, reauth=false, payload=None))]
+    /// `interface` carries the packet (the classify's NexthopInterfaceIndex); None leaves it empty.
+    /// `local_interface` owns the local address (the classify's InterfaceIndex), by default the
+    /// same one.
+    #[pyo3(signature = (flow, *, pid=0, reauth=false, payload=None, interface=Some(0), local_interface=None))]
     fn ale_connect(
         &self,
         py: Python<'_>,
@@ -971,20 +988,26 @@ impl Sim {
         pid: u64,
         reauth: bool,
         payload: Option<&[u8]>,
+        interface: Option<u32>,
+        local_interface: Option<u32>,
     ) -> PyResult<CalloutOutcome> {
         self.require_open()?;
+        let interfaces = ale_interfaces(interface, local_interface);
         let payload = payload.unwrap_or_default().to_vec();
         Ok(py
             .detach(|| match (flow.v4(), flow.v6()) {
-                (Some(spec), _) => api::ale_connect_v4(spec, reauth, pid, &payload),
-                (_, Some(spec)) => api::ale_connect_v6(spec, reauth, pid, &payload),
+                (Some(spec), _) => api::ale_connect_v4(spec, reauth, pid, interfaces, &payload),
+                (_, Some(spec)) => api::ale_connect_v6(spec, reauth, pid, interfaces, &payload),
                 _ => unreachable!("Flow families are checked at construction"),
             })
             .into())
     }
 
     /// ALE inbound-accept classify.
-    #[pyo3(signature = (flow, *, pid=0, reauth=false, payload=None))]
+    /// `interface` carries the packet (the classify's ArrivalInterfaceIndex); None leaves it empty.
+    /// `local_interface` owns the local address (the classify's InterfaceIndex), by default the
+    /// same one.
+    #[pyo3(signature = (flow, *, pid=0, reauth=false, payload=None, interface=Some(0), local_interface=None))]
     fn ale_accept(
         &self,
         py: Python<'_>,
@@ -992,35 +1015,40 @@ impl Sim {
         pid: u64,
         reauth: bool,
         payload: Option<&[u8]>,
+        interface: Option<u32>,
+        local_interface: Option<u32>,
     ) -> PyResult<CalloutOutcome> {
         self.require_open()?;
+        let interfaces = ale_interfaces(interface, local_interface);
         let payload = payload.unwrap_or_default().to_vec();
         Ok(py
             .detach(|| match (flow.v4(), flow.v6()) {
-                (Some(spec), _) => api::ale_accept_v4(spec, reauth, pid, &payload),
-                (_, Some(spec)) => api::ale_accept_v6(spec, reauth, pid, &payload),
+                (Some(spec), _) => api::ale_accept_v4(spec, reauth, pid, interfaces, &payload),
+                (_, Some(spec)) => api::ale_accept_v6(spec, reauth, pid, interfaces, &payload),
                 _ => unreachable!("Flow families are checked at construction"),
             })
             .into())
     }
 
     /// IP-packet-layer classify for a structured packet around `payload`.
-    /// `direction` is `"outbound"` / `"inbound"`.
-    #[pyo3(signature = (flow, direction, payload=None))]
+    /// `direction` is `"outbound"` / `"inbound"`. `interface` is the interface index the
+    /// classify reports.
+    #[pyo3(signature = (flow, direction, payload=None, *, interface=0))]
     fn packet(
         &self,
         py: Python<'_>,
         flow: &Flow,
         direction: &Bound<'_, PyAny>,
         payload: Option<&[u8]>,
+        interface: u32,
     ) -> PyResult<CalloutOutcome> {
         self.require_open()?;
         let direction = parse_direction(direction)?;
         let payload = payload.unwrap_or_default().to_vec();
         Ok(py
             .detach(|| match (flow.v4(), flow.v6()) {
-                (Some(spec), _) => api::packet_v4(spec, direction, &payload),
-                (_, Some(spec)) => api::packet_v6(spec, direction, &payload),
+                (Some(spec), _) => api::packet_v4(spec, direction, interface, &payload),
+                (_, Some(spec)) => api::packet_v6(spec, direction, interface, &payload),
                 _ => unreachable!("Flow families are checked at construction"),
             })
             .into())
@@ -1124,6 +1152,7 @@ impl Sim {
                 ipv6: p.ipv6,
                 transport: p.transport,
                 loopback: p.loopback,
+                interface_index: p.interface_index,
                 data: p.data,
             })
             .collect())

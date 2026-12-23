@@ -1,4 +1,4 @@
-go 1.20
+go 1.23
 
 // Build kext_tester against the local kext_interface (incl. pipe_connection.go)
 // instead of the pinned remote pseudo-version in kext_tester/go.mod. Required by

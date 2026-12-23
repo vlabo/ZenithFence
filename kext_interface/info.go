@@ -1,7 +1,6 @@
 package kext_interface
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -38,15 +37,19 @@ type LogLine struct {
 }
 
 type connectionV4Internal struct {
-	Id           uint64
-	ProcessId    uint64
-	Direction    byte
-	Protocol     byte
-	LocalIp      [4]byte
-	RemoteIp     [4]byte
-	LocalPort    uint16
-	RemotePort   uint16
-	PayloadLayer uint8
+	Id         uint64
+	ProcessId  uint64
+	Direction  byte
+	Protocol   byte
+	LocalIp    [4]byte
+	RemoteIp   [4]byte
+	LocalPort  uint16
+	RemotePort uint16
+	// InterfaceIndex is the index (IF_INDEX) of the network interface the
+	// packet goes out of (outbound) or came in on (inbound): the Index of
+	// net.InterfaceByIndex. 0 if the kext does not know it.
+	InterfaceIndex uint32
+	PayloadLayer   uint8
 }
 
 type ConnectionV4 struct {
@@ -62,7 +65,8 @@ func (c *ConnectionV4) Compare(other *ConnectionV4) bool {
 		c.LocalIp == other.LocalIp &&
 		c.RemoteIp == other.RemoteIp &&
 		c.LocalPort == other.LocalPort &&
-		c.RemotePort == other.RemotePort
+		c.RemotePort == other.RemotePort &&
+		c.InterfaceIndex == other.InterfaceIndex
 }
 
 func (c *ConnectionV4) IsInfoOnly() bool {
@@ -70,15 +74,19 @@ func (c *ConnectionV4) IsInfoOnly() bool {
 }
 
 type connectionV6Internal struct {
-	Id           uint64
-	ProcessId    uint64
-	Direction    byte
-	Protocol     byte
-	LocalIp      [16]byte
-	RemoteIp     [16]byte
-	LocalPort    uint16
-	RemotePort   uint16
-	PayloadLayer uint8
+	Id         uint64
+	ProcessId  uint64
+	Direction  byte
+	Protocol   byte
+	LocalIp    [16]byte
+	RemoteIp   [16]byte
+	LocalPort  uint16
+	RemotePort uint16
+	// InterfaceIndex is the index (IF_INDEX) of the network interface the
+	// packet goes out of (outbound) or came in on (inbound): the Index of
+	// net.InterfaceByIndex. 0 if the kext does not know it.
+	InterfaceIndex uint32
+	PayloadLayer   uint8
 }
 
 type ConnectionV6 struct {
@@ -94,7 +102,8 @@ func (c ConnectionV6) Compare(other *ConnectionV6) bool {
 		c.LocalIp == other.LocalIp &&
 		c.RemoteIp == other.RemoteIp &&
 		c.LocalPort == other.LocalPort &&
-		c.RemotePort == other.RemotePort
+		c.RemotePort == other.RemotePort &&
+		c.InterfaceIndex == other.InterfaceIndex
 }
 
 func (c *ConnectionV6) IsInfoOnly() bool {
@@ -161,36 +170,23 @@ type ConnectionUpdateEnd struct {
 }
 
 func parseGenericInfo[T any](data []byte) (Info, error) {
-	var new T
-	reader := bytes.NewReader(data)
-
-	err := binary.Read(reader, binary.LittleEndian, &new)
-	if err != nil {
+	info := new(T)
+	if _, err := binary.Decode(data, binary.LittleEndian, info); err != nil {
 		return nil, err
 	}
-	return &new, nil
+	return info, nil
 }
 
 func parseConnectionV4(data []byte) (Info, error) {
 	conn := &ConnectionV4{}
-	reader := bytes.NewReader(data)
 
 	// Read fixed size values
-	err := binary.Read(reader, binary.LittleEndian, &conn.connectionV4Internal)
+	n, err := binary.Decode(data, binary.LittleEndian, &conn.connectionV4Internal)
 	if err != nil {
 		return nil, err
 	}
 
-	// Read size of payload
-	var size uint32
-	err = binary.Read(reader, binary.LittleEndian, &size)
-	if err != nil {
-		return nil, err
-	}
-
-	// Read the array
-	conn.Payload = make([]byte, size)
-	err = binary.Read(reader, binary.LittleEndian, conn.Payload)
+	conn.Payload, err = parsePayload(data[n:])
 	if err != nil {
 		return nil, err
 	}
@@ -199,90 +195,75 @@ func parseConnectionV4(data []byte) (Info, error) {
 
 func parseConnectionV6(data []byte) (Info, error) {
 	conn := &ConnectionV6{}
-	reader := bytes.NewReader(data)
 
 	// Read fixed size values
-	err := binary.Read(reader, binary.LittleEndian, &conn.connectionV6Internal)
+	n, err := binary.Decode(data, binary.LittleEndian, &conn.connectionV6Internal)
 	if err != nil {
 		return nil, err
 	}
 
-	// Read size of payload
-	var size uint32
-	err = binary.Read(reader, binary.LittleEndian, &size)
-	if err != nil {
-		return nil, err
-	}
-
-	// Read the array
-	conn.Payload = make([]byte, size)
-	err = binary.Read(reader, binary.LittleEndian, conn.Payload)
+	conn.Payload, err = parsePayload(data[n:])
 	if err != nil {
 		return nil, err
 	}
 	return conn, nil
 }
 
-func parseLogLine(data []byte) (Info, error) {
-	var logLine LogLine
-	reader := bytes.NewReader(data)
+// parsePayload returns the payload of a connection event: its size (u32), then its bytes. The
+// payload is a part of data, not a copy.
+func parsePayload(data []byte) ([]byte, error) {
+	if len(data) < 4 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	size := binary.LittleEndian.Uint32(data)
+	data = data[4:]
+	if uint64(size) > uint64(len(data)) {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return data[:size:size], nil
+}
 
-	err := binary.Read(reader, binary.LittleEndian, &logLine.Severity)
-	if err != nil {
-		return nil, err
+func parseLogLine(data []byte) (Info, error) {
+	if len(data) < 1 {
+		return nil, io.ErrUnexpectedEOF
 	}
-	// Read string
-	line := make([]byte, len(data)-1) // -1 for the severity enum.
-	err = binary.Read(reader, binary.LittleEndian, &line)
-	if err != nil {
-		return nil, err
-	}
-	logLine.Line = string(line)
-	return &logLine, nil
+	return &LogLine{Severity: data[0], Line: string(data[1:])}, nil
 }
 
 type Info any
 
+// RecvInfo reads the next event. It allocates the event and one buffer for its data, which the
+// payload of a connection event keeps using.
 func RecvInfo(reader io.Reader) (Info, error) {
-	var infoType byte
-	err := binary.Read(reader, binary.LittleEndian, &infoType)
-	if err != nil {
+	// Read the type and the size of the data
+	var header [5]byte
+	if _, err := io.ReadFull(reader, header[:]); err != nil {
 		return nil, err
 	}
 
-	// Read size of data
-	var size uint32
-	err = binary.Read(reader, binary.LittleEndian, &size)
-	if err != nil {
+	data := make([]byte, binary.LittleEndian.Uint32(header[1:]))
+	if _, err := io.ReadFull(reader, data); err != nil {
 		return nil, err
 	}
 
-	data := make([]byte, size)
-	n, err := reader.Read(data)
-	if err != nil {
-		return nil, err
+	switch header[0] {
+	case infoLogLine:
+		return parseLogLine(data)
+	case infoConnectionIpv4:
+		return parseConnectionV4(data)
+	case infoConnectionIpv6:
+		return parseConnectionV6(data)
+	case infoConnectionEndEventV4:
+		return parseGenericInfo[ConnectionEndV4](data)
+	case infoConnectionEndEventV6:
+		return parseGenericInfo[ConnectionEndV6](data)
+	case infoConnectionUpdateEventV4:
+		return parseGenericInfo[ConnectionUpdateV4](data)
+	case infoConnectionUpdateEventV6:
+		return parseGenericInfo[ConnectionUpdateV6](data)
+	case infoConnectionUpdateEnd:
+		return parseGenericInfo[ConnectionUpdateEnd](data)
+	default:
+		return nil, ErrorUnknownInfoType
 	}
-
-	if n != int(size) {
-		return nil, errors.New("not enough data read")
-	}
-
-	// Map of infoType to parser functions
-	parsers := map[byte]func([]byte) (Info, error){
-		infoLogLine:                 parseLogLine,
-		infoConnectionIpv4:          parseConnectionV4,
-		infoConnectionIpv6:          parseConnectionV6,
-		infoConnectionEndEventV4:    parseGenericInfo[ConnectionEndV4],
-		infoConnectionEndEventV6:    parseGenericInfo[ConnectionEndV6],
-		infoConnectionUpdateEventV4: parseGenericInfo[ConnectionUpdateV4],
-		infoConnectionUpdateEventV6: parseGenericInfo[ConnectionUpdateV6],
-		infoConnectionUpdateEnd:     parseGenericInfo[ConnectionUpdateEnd],
-	}
-
-	parser, ok := parsers[infoType]
-	if ok {
-		return parser(data)
-	}
-
-	return nil, ErrorUnknownInfoType
 }

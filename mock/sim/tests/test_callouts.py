@@ -107,6 +107,133 @@ class InfoOnlyTests(unittest.TestCase):
             self.assertEqual((info.id, info.pid, info.direction), (PACKET_MISSING_ID, 31, "inbound"))
 
 
+class InterfaceTests(unittest.TestCase):
+    """Every connection event carries the interface that carries the packet: the one it goes out of,
+    or came in on. That is not always the one that owns the local address (weak host model)."""
+
+    # (flow, inbound): both address families, TCP and UDP, both directions
+    FLOWS = [
+        (Flow("tcp", "10.0.0.5", 50000, "93.184.215.14", 443), False),
+        (Flow("udp", "10.0.0.5", 50001, "1.1.1.1", 53), False),
+        (Flow("tcp", "fd00::5", 50002, "2606:4700::1111", 443), False),
+        (Flow("udp", "fd00::5", 50003, "2606:4700::1111", 53), False),
+        (Flow("tcp", "10.0.0.5", 443, "93.184.215.14", 50004), True),
+        (Flow("udp", "10.0.0.5", 4000, "93.184.215.14", 50005), True),
+        (Flow("tcp", "fd00::5", 443, "2606:4700::1111", 50006), True),
+        (Flow("udp", "fd00::5", 4000, "2606:4700::1111", 50007), True),
+    ]
+
+    def classify(self, sim, flow, inbound, **kwargs):
+        return (sim.ale_accept if inbound else sim.ale_connect)(flow, pid=3, payload=b"x", **kwargs)
+
+    def test_weak_host_reports_the_carrying_interface(self):
+        for flow, inbound in self.FLOWS:
+            with self.subTest(flow=flow, inbound=inbound), attached(holding) as (sim, _agent):
+                self.assertTrue(self.classify(sim, flow, inbound, interface=7, local_interface=9).absorb)
+                [asked] = connections(drain_events(sim))
+                self.assertNotEqual(asked.id, PACKET_MISSING_ID)
+                self.assertEqual((asked.flow, asked.interface_index), (flow, 7))
+
+    def test_weak_host_info_only_events(self):
+        loopback = [
+            (Flow("tcp", "127.0.0.1", 8080, "127.0.0.1", 50000), True, False),
+            (Flow("udp", "::1", 8080, "::1", 50001), True, False),
+        ]
+        reauthorized = [(flow, inbound, True) for flow, inbound in self.FLOWS if not inbound]
+        for flow, inbound, reauth in reauthorized + loopback:
+            with self.subTest(flow=flow, inbound=inbound), attached(holding) as (sim, _agent):
+                outcome = self.classify(sim, flow, inbound, reauth=reauth, interface=7, local_interface=9)
+                self.assertEqual(outcome_name(outcome), "permit")
+                [info] = connections(drain_events(sim))
+                self.assertEqual((info.id, info.flow, info.interface_index), (PACKET_MISSING_ID, flow, 7))
+
+    def test_weak_host_later_packets(self):
+        """The events of a connection that is already cached: an accept held again while undecided
+        and an undecided connect classified again."""
+        for flow, inbound in self.FLOWS:
+            with self.subTest(flow=flow, inbound=inbound), attached(holding) as (sim, _agent):
+                self.classify(sim, flow, inbound, interface=7, local_interface=9)
+                self.classify(sim, flow, inbound, reauth=True, interface=8, local_interface=9)
+                self.assertEqual([e.interface_index for e in connections(drain_events(sim))], [7, 8])
+
+    def test_unknown_carrying_interface_falls_back_to_the_local_one(self):
+        for flow, inbound in self.FLOWS:
+            for unknown in (None, 0):  # the classify field is empty, or holds no index
+                with self.subTest(flow=flow, inbound=inbound, unknown=unknown), attached(holding) as (sim, _agent):
+                    self.classify(sim, flow, inbound, interface=unknown, local_interface=9)
+                    [asked] = connections(drain_events(sim))
+                    self.assertEqual(asked.interface_index, 9)
+
+    def test_no_interface_known(self):
+        for flow, inbound in self.FLOWS:
+            with self.subTest(flow=flow, inbound=inbound), attached(holding) as (sim, _agent):
+                self.classify(sim, flow, inbound, interface=None)
+                [asked] = connections(drain_events(sim))
+                self.assertEqual(asked.interface_index, 0)
+
+    def test_large_interface_index(self):
+        for flow, inbound in self.FLOWS:
+            with self.subTest(flow=flow, inbound=inbound), attached(holding) as (sim, _agent):
+                self.classify(sim, flow, inbound, interface=0xFFFFFFFE, local_interface=9)
+                [asked] = connections(drain_events(sim))
+                self.assertEqual(asked.interface_index, 0xFFFFFFFE)
+
+    def test_accept_is_reinjected_on_the_local_interface(self):
+        """Only the report changes: a held accept is still delivered to the interface that owns the
+        address."""
+        for flow, inbound in self.FLOWS:
+            if not inbound:
+                continue
+            with self.subTest(flow=flow), attached() as (sim, _agent):
+                self.assertTrue(self.classify(sim, flow, inbound, interface=7, local_interface=9).absorb)
+                [released] = wait_injected(sim)
+                self.assertEqual((released.inbound, released.transport, released.interface_index), (True, True, 9))
+
+    def test_pended_ale_connections(self):
+        for flow, accept in [
+            (Flow("tcp", "10.0.0.5", 50000, "93.184.215.14", 443), False),
+            (Flow("udp", "fd00::5", 50001, "2606:4700::1111", 53), False),
+            (Flow("tcp", "10.0.0.5", 443, "93.184.215.14", 50002), True),
+            (Flow("udp", "fd00::5", 4000, "2606:4700::1111", 50003), True),
+        ]:
+            with self.subTest(flow=flow, accept=accept), attached(holding) as (sim, _agent):
+                call = sim.ale_accept if accept else sim.ale_connect
+                self.assertTrue(call(flow, pid=3, payload=b"x", interface=7).absorb)
+                asked = wait_event(sim, lambda e: e.kind == "connection")
+                assert asked is not None
+                self.assertNotEqual(asked.id, PACKET_MISSING_ID)
+                self.assertEqual((asked.flow, asked.interface_index), (flow, 7))
+
+    def test_info_only_events(self):
+        with attached(holding) as (sim, _agent):
+            reauthorized = Flow("tcp", "10.0.0.5", 50000, "93.184.215.14", 443)
+            self.assertEqual(outcome_name(sim.ale_connect(reauthorized, pid=1, reauth=True, interface=11)), "permit")
+            loopback = Flow("tcp", "127.0.0.1", 8080, "127.0.0.1", 50000)
+            self.assertEqual(outcome_name(sim.ale_accept(loopback, pid=2, interface=1)), "permit")
+            events = connections(drain_events(sim))
+            self.assertEqual(
+                [(e.id, e.flow, e.interface_index) for e in events],
+                [(PACKET_MISSING_ID, reauthorized, 11), (PACKET_MISSING_ID, loopback, 1)],
+            )
+
+    def test_packet_layer_reports_its_own_interface(self):
+        with attached(holding) as (sim, _agent):
+            # ALE reported the connection on one interface; the packet layer reports the interface
+            # each held packet actually goes out of.
+            flow = Flow("tcp", "10.0.0.5", 50000, "93.184.215.14", 443)
+            sim.ale_connect(flow, pid=1, reauth=True, interface=11)
+            self.assertEqual(outcome_name(sim.packet(flow, "outbound", b"data", interface=12)), "absorb")
+            icmp = Flow("icmp", "10.0.0.5", 0, "10.0.0.1", 0)
+            self.assertEqual(outcome_name(sim.packet(icmp, "inbound", b"\x00\x00\x00\x00", interface=13)), "absorb")
+            icmp6 = Flow("icmpv6", "fd00::5", 0, "fd00::1", 0)
+            self.assertEqual(outcome_name(sim.packet(icmp6, "outbound", b"\x80\x00\x00\x00", interface=14)), "absorb")
+            events = connections(drain_events(sim))
+            self.assertEqual(
+                [(e.flow, e.payload_layer, e.interface_index) for e in events],
+                [(flow, TRANSPORT, 11), (flow, NETWORK, 12), (icmp, NETWORK, 13), (icmp6, NETWORK, 14)],
+            )
+
+
 class InboundTests(unittest.TestCase):
     def test_inbound_packet_ahead_of_ale_goes_on_to_ale(self):
         # Inbound, the packet layer runs before ALE: a packet of a connection it does not know is

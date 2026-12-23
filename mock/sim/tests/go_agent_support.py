@@ -111,7 +111,7 @@ def decode_frame(frame: bytes) -> dict[str, Any]:
         ip_len = 4 if info_type == 1 else 16
         out["id"], out["process_id"], out["direction"] = take("QQB")
         tuple_fields(ip_len)
-        out["payload_layer"], payload_len = take("BI")
+        out["interface_index"], out["payload_layer"], payload_len = take("IBI")
         payload = data[offset : offset + payload_len]
         if len(payload) != payload_len:
             raise ValueError(f"payload_len {payload_len} but {len(payload)} bytes left")
@@ -191,6 +191,8 @@ def tee_fields(event: Event) -> dict[str, Any]:
         out["process_id"] = event.pid
     if event.direction is not None:
         out["direction"] = {"outbound": 0, "inbound": 1}.get(event.direction, event.direction)
+    if event.interface_index is not None:
+        out["interface_index"] = event.interface_index
     if event.payload_layer is not None:
         out["payload_layer"] = event.payload_layer
     if event.payload is not None:

@@ -28,7 +28,12 @@ struct AleLayerData {
     local_port: u16,
     remote_ip: IpAddress,
     remote_port: u16,
+    /// The interface that carries the packet: the one it goes out of (outbound) or came in on
+    /// (inbound). Reported to user space. See `carrying_interface`.
     interface_index: u32,
+    /// The interface that owns the local address. The inbound reinjection delivers the packet
+    /// there.
+    local_interface_index: u32,
     sub_interface_index: u32,
 }
 
@@ -82,8 +87,29 @@ fn get_ipv6_address(data: &CalloutData, index: usize) -> IpAddress {
     ))
 }
 
+/// The interface that carries the packet of an ALE classify, from `carrying_field`: the next-hop
+/// interface of a connect, the arrival interface of an accept.
+///
+/// The layers' `InterfaceIndex` (`local_interface_index`) is the interface that owns the local
+/// address. That is usually the same one, but not when the weak host model lets an address be used
+/// on another interface. It stands in when WFP does not know the carrying interface.
+fn carrying_interface(
+    data: &CalloutData,
+    carrying_field: usize,
+    local_interface_index: u32,
+) -> u32 {
+    let Some(ValueType::FwpUint32) = data.get_value_type(carrying_field) else {
+        return local_interface_index;
+    };
+    match data.get_value_u32(carrying_field) {
+        0 => local_interface_index,
+        index => index,
+    }
+}
+
 pub fn ale_layer_connect_v4(data: CalloutData) {
     type Fields = FieldsAleAuthConnectV4;
+    let local_interface_index = data.get_value_u32(Fields::InterfaceIndex as usize);
     let ale_data = AleLayerData {
         is_ipv6: false,
         reauthorize: data.is_reauthorize(Fields::Flags as usize),
@@ -94,8 +120,13 @@ pub fn ale_layer_connect_v4(data: CalloutData) {
         local_port: data.get_value_u16(Fields::IpLocalPort as usize),
         remote_ip: get_ipv4_address(&data, Fields::IpRemoteAddress as usize),
         remote_port: data.get_value_u16(Fields::IpRemotePort as usize),
-        interface_index: 0,
-        sub_interface_index: 0,
+        interface_index: carrying_interface(
+            &data,
+            Fields::NexthopInterfaceIndex as usize,
+            local_interface_index,
+        ),
+        local_interface_index,
+        sub_interface_index: data.get_value_u32(Fields::SubInterfaceIndex as usize),
     };
 
     ale_layer_auth_outbound(data, ale_data);
@@ -103,6 +134,7 @@ pub fn ale_layer_connect_v4(data: CalloutData) {
 
 pub fn ale_layer_accept_v4(data: CalloutData) {
     type Fields = FieldsAleAuthRecvAcceptV4;
+    let local_interface_index = data.get_value_u32(Fields::InterfaceIndex as usize);
     let ale_data = AleLayerData {
         is_ipv6: false,
         reauthorize: data.is_reauthorize(Fields::Flags as usize),
@@ -113,7 +145,12 @@ pub fn ale_layer_accept_v4(data: CalloutData) {
         local_port: data.get_value_u16(Fields::IpLocalPort as usize),
         remote_ip: get_ipv4_address(&data, Fields::IpRemoteAddress as usize),
         remote_port: data.get_value_u16(Fields::IpRemotePort as usize),
-        interface_index: data.get_value_u32(Fields::InterfaceIndex as usize),
+        interface_index: carrying_interface(
+            &data,
+            Fields::ArrivalInterfaceIndex as usize,
+            local_interface_index,
+        ),
+        local_interface_index,
         sub_interface_index: data.get_value_u32(Fields::SubInterfaceIndex as usize),
     };
     ale_layer_auth_inbound(data, ale_data);
@@ -122,6 +159,7 @@ pub fn ale_layer_accept_v4(data: CalloutData) {
 pub fn ale_layer_connect_v6(data: CalloutData) {
     type Fields = FieldsAleAuthConnectV6;
 
+    let local_interface_index = data.get_value_u32(Fields::InterfaceIndex as usize);
     let ale_data = AleLayerData {
         is_ipv6: true,
         reauthorize: data.is_reauthorize(Fields::Flags as usize),
@@ -132,7 +170,12 @@ pub fn ale_layer_connect_v6(data: CalloutData) {
         local_port: data.get_value_u16(Fields::IpLocalPort as usize),
         remote_ip: get_ipv6_address(&data, Fields::IpRemoteAddress as usize),
         remote_port: data.get_value_u16(Fields::IpRemotePort as usize),
-        interface_index: data.get_value_u32(Fields::InterfaceIndex as usize),
+        interface_index: carrying_interface(
+            &data,
+            Fields::NexthopInterfaceIndex as usize,
+            local_interface_index,
+        ),
+        local_interface_index,
         sub_interface_index: data.get_value_u32(Fields::SubInterfaceIndex as usize),
     };
 
@@ -141,6 +184,7 @@ pub fn ale_layer_connect_v6(data: CalloutData) {
 
 pub fn ale_layer_accept_v6(data: CalloutData) {
     type Fields = FieldsAleAuthRecvAcceptV6;
+    let local_interface_index = data.get_value_u32(Fields::InterfaceIndex as usize);
     let ale_data = AleLayerData {
         is_ipv6: true,
         reauthorize: data.is_reauthorize(Fields::Flags as usize),
@@ -151,7 +195,12 @@ pub fn ale_layer_accept_v6(data: CalloutData) {
         local_port: data.get_value_u16(Fields::IpLocalPort as usize),
         remote_ip: get_ipv6_address(&data, Fields::IpRemoteAddress as usize),
         remote_port: data.get_value_u16(Fields::IpRemotePort as usize),
-        interface_index: data.get_value_u32(Fields::InterfaceIndex as usize),
+        interface_index: carrying_interface(
+            &data,
+            Fields::ArrivalInterfaceIndex as usize,
+            local_interface_index,
+        ),
+        local_interface_index,
         sub_interface_index: data.get_value_u32(Fields::SubInterfaceIndex as usize),
     };
     ale_layer_auth_inbound(data, ale_data);
@@ -202,9 +251,12 @@ fn ale_layer_auth_outbound(mut data: CalloutData, ale_data: AleLayerData) {
             // A pended connect whose verdict timed out lands here too, when its completion
             // classifies it again (`Device::resolve_unanswered`).
             Verdict::Undecided => {
-                if let Some(info) =
-                    id_cache::build_info_only(&key, ale_data.process_id, ale_data.direction)
-                {
+                if let Some(info) = id_cache::build_info_only(
+                    &key,
+                    ale_data.process_id,
+                    ale_data.direction,
+                    ale_data.interface_index,
+                ) {
                     let _ = device.event_queue.push(info);
                 }
                 data.action_permit();
@@ -248,9 +300,12 @@ fn ale_layer_auth_outbound(mut data: CalloutData, ale_data: AleLayerData) {
                 ale_data.process_id
             );
             add_connection(device, &key, &ale_data, None, None);
-            if let Some(info) =
-                id_cache::build_info_only(&key, ale_data.process_id, ale_data.direction)
-            {
+            if let Some(info) = id_cache::build_info_only(
+                &key,
+                ale_data.process_id,
+                ale_data.direction,
+                ale_data.interface_index,
+            ) {
                 let _ = device.event_queue.push(info);
             }
             data.action_permit();
@@ -273,7 +328,14 @@ fn ale_layer_auth_outbound(mut data: CalloutData, ale_data: AleLayerData) {
                     // pended is blocked without caching (like the backlog above), so a retry is
                     // pended again instead of taken for a connection that predates the driver.
                     add_connection(device, &key, &ale_data, None, None);
-                    device.queue_packet(key, packet, ale_data.process_id, ale_data.direction, true)
+                    device.queue_packet(
+                        key,
+                        packet,
+                        ale_data.process_id,
+                        ale_data.direction,
+                        ale_data.interface_index,
+                        true,
+                    )
                 }
                 Err(err) => {
                     crate::err!("failed to pend packet: {}", err);
@@ -341,6 +403,7 @@ fn ale_layer_auth_inbound(mut data: CalloutData, ale_data: AleLayerData) {
                         packet,
                         ale_data.process_id,
                         ale_data.direction,
+                        ale_data.interface_index,
                         true,
                     ),
                     Err(err) => {
@@ -389,11 +452,20 @@ fn ale_layer_auth_inbound(mut data: CalloutData, ale_data: AleLayerData) {
             // The inbound packet layer ran before this layer and found no entry, so it passed this
             // packet uncounted. Count it on the new connection.
             let first_rx = inbound_packet_size(&data, &ale_data);
-            add_connection(device, &key, &ale_data, Some(Verdict::Accept), Some(first_rx));
+            add_connection(
+                device,
+                &key,
+                &ale_data,
+                Some(Verdict::Accept),
+                Some(first_rx),
+            );
 
-            if let Some(info) =
-                id_cache::build_info_only(&key, ale_data.process_id, ale_data.direction)
-            {
+            if let Some(info) = id_cache::build_info_only(
+                &key,
+                ale_data.process_id,
+                ale_data.direction,
+                ale_data.interface_index,
+            ) {
                 let _ = device.event_queue.push(info);
             }
 
@@ -425,9 +497,14 @@ fn ale_layer_auth_inbound(mut data: CalloutData, ale_data: AleLayerData) {
 
         let can_pend_connection = !ale_data.reauthorize;
         match save_packet_inbound(device, &mut data, &ale_data, can_pend_connection) {
-            Ok(packet) => {
-                device.queue_packet(key, packet, ale_data.process_id, ale_data.direction, true)
-            }
+            Ok(packet) => device.queue_packet(
+                key,
+                packet,
+                ale_data.process_id,
+                ale_data.direction,
+                ale_data.interface_index,
+                true,
+            ),
             Err(err) => {
                 crate::err!("failed to pend packet: {}", err);
             }
@@ -594,7 +671,7 @@ fn create_packet_list(
         &device.network_allocator,
         address,
         inbound,
-        ale_data.interface_index,
+        ale_data.local_interface_index,
         ale_data.sub_interface_index,
     )
     .inspect_err(|err| crate::err!("failed to clone packet: {}", err))
@@ -685,7 +762,9 @@ pub fn ale_resource_monitor(data: CalloutData) {
                     data.get_value_u16(Fields::IpLocalPort as usize),
                 ),
                 |conn| {
-                    let _ = device.event_queue.push(conn.end_info(conn.get_process_id()));
+                    let _ = device
+                        .event_queue
+                        .push(conn.end_info(conn.get_process_id()));
                 },
             );
         }
@@ -704,7 +783,9 @@ pub fn ale_resource_monitor(data: CalloutData) {
                     data.get_value_u16(Fields::IpLocalPort as usize),
                 ),
                 |conn| {
-                    let _ = device.event_queue.push(conn.end_info(conn.get_process_id()));
+                    let _ = device
+                        .event_queue
+                        .push(conn.end_info(conn.get_process_id()));
                 },
             );
         }
@@ -723,7 +804,9 @@ pub fn ale_resource_monitor(data: CalloutData) {
                     data.get_value_u16(Fields::IpLocalPort as usize),
                 ),
                 |conn| {
-                    let _ = device.event_queue.push(conn.end_info(conn.get_process_id()));
+                    let _ = device
+                        .event_queue
+                        .push(conn.end_info(conn.get_process_id()));
                 },
             );
         }
@@ -742,7 +825,9 @@ pub fn ale_resource_monitor(data: CalloutData) {
                     data.get_value_u16(Fields::IpLocalPort as usize),
                 ),
                 |conn| {
-                    let _ = device.event_queue.push(conn.end_info(conn.get_process_id()));
+                    let _ = device
+                        .event_queue
+                        .push(conn.end_info(conn.get_process_id()));
                 },
             );
         }
